@@ -60,7 +60,7 @@ async def run_subprocess_streaming(
     cmd: list[str],
     cwd: Path,
     stdin_text: str | None = None,
-    env_extra: dict[str, str] | None = None,
+    env_extra: dict[str, str | None] | None = None,
     first_token_timeout_sec: float = 45.0,
     total_timeout_sec: float = 600.0,
     on_stdout_line: Callable[[str], None] | None = None,
@@ -70,12 +70,20 @@ async def run_subprocess_streaming(
 
     A final unterminated line is emitted at EOF. Stdin is fed concurrently, so a
     child that does not consume input cannot prevent either watchdog firing.
+    An env_extra value of None removes that inherited variable in the child;
+    the parent environment is unchanged. PYTHONUTF8 is always forced to 1.
     """
     for value in (first_token_timeout_sec, total_timeout_sec):
         if not math.isfinite(value) or value <= 0:
             raise ValueError("Subprocess timeouts must be positive and finite")
     started = time.monotonic()
-    env = {**os.environ, **(env_extra or {}), "PYTHONUTF8": "1"}
+    env = dict(os.environ)
+    for name, value in (env_extra or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    env["PYTHONUTF8"] = "1"
     group_options = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         if sys.platform == "win32"

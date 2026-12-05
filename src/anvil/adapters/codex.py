@@ -1,5 +1,6 @@
 """Codex exec adapter: stdin prompts, JSONL progress and a final-message file."""
 
+import os
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,21 @@ from .base import (
     _assistant_text,
     _json_events,
     _usage,
+)
+
+# A new exec session must not attach to its parent's desktop runtime/session.
+# Authentication, permission profiles, and workspace restrictions stay inherited.
+_DESKTOP_CONTEXT_ENV = frozenset(
+    {
+        "CODEX_APP_RUNTIME_CLI_PATH",
+        "CODEX_APP_TOOLS_PIPE_PATH",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "CODEX_WINDOWS_REGISTERED_CORE",
+        "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_TOOL_CALL_ID",
+    }
 )
 
 
@@ -57,6 +73,9 @@ class CodexAdapter(BaseCliAdapter):
                 cmd,
                 cwd=cwd,
                 stdin_text=prompt,
+                env_extra={
+                    name: None for name in os.environ if name.upper() in _DESKTOP_CONTEXT_ENV
+                },
                 first_token_timeout_sec=first_token_timeout_sec,
                 total_timeout_sec=total_timeout_sec,
                 on_stdout_line=on_stream_line,

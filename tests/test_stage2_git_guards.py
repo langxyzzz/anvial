@@ -366,6 +366,33 @@ print('诊断', file=sys.stderr)
     assert "".join(stderr_lines) == result.stderr
 
 
+async def test_subprocess_removes_child_environment_without_mutating_parent(tmp_path, monkeypatch):
+    monkeypatch.setenv("ANVIL_TEST_REMOVE", "parent-only")
+    monkeypatch.setenv("ANVIL_TEST_KEEP", "preserved")
+    overrides = {"ANVIL_TEST_REMOVE": None, "ANVIL_TEST_ABSENT": None, "PYTHONUTF8": None}
+    result = await run_subprocess_streaming(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, os; print(json.dumps({k: os.getenv(k) for k in "
+                "('ANVIL_TEST_REMOVE', 'ANVIL_TEST_KEEP', 'PYTHONUTF8')}))"
+            ),
+        ],
+        tmp_path,
+        env_extra=overrides,
+    )
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == {
+        "ANVIL_TEST_REMOVE": None,
+        "ANVIL_TEST_KEEP": "preserved",
+        "PYTHONUTF8": "1",
+    }
+    assert os.environ["ANVIL_TEST_REMOVE"] == "parent-only"
+    assert os.environ["ANVIL_TEST_KEEP"] == "preserved"
+    assert overrides == {"ANVIL_TEST_REMOVE": None, "ANVIL_TEST_ABSENT": None, "PYTHONUTF8": None}
+
+
 async def test_subprocess_long_lines_invalid_utf8_and_nonzero_exit(tmp_path: Path) -> None:
     script = """
 import sys

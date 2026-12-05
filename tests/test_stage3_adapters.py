@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ from anvil.events import AnvilEvent, EventBus
 
 MOCK_CLI = r"""
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -26,8 +28,21 @@ if '--version' in args:
     raise SystemExit(0)
 
 prompt = sys.stdin.read()
+invocation = {'args': args, 'stdin': prompt, 'cwd': str(Path.cwd())}
+if '--mock-env-probe' in args:
+    names = {
+        'CODEX_APP_RUNTIME_CLI_PATH', 'CODEX_APP_TOOLS_PIPE_PATH',
+        'CODEX_INTERNAL_ORIGINATOR_OVERRIDE', 'CODEX_WINDOWS_REGISTERED_CORE',
+        'CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY', 'CODEX_THREAD_ID',
+        'CODEX_SESSION_ID', 'CODEX_TOOL_CALL_ID', 'OPENAI_API_KEY', 'CODEX_API_KEY',
+        'CODEX_HOME', 'CODEX_PERMISSION_PROFILE', 'CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY',
+        'HTTPS_PROXY', 'PATH',
+    }
+    invocation['environment'] = {
+        key.upper(): value for key, value in os.environ.items() if key.upper() in names
+    }
 Path(engine + '-invocation.json').write_text(
-    json.dumps({'args': args, 'stdin': prompt, 'cwd': str(Path.cwd())}, ensure_ascii=False),
+    json.dumps(invocation, ensure_ascii=False),
     encoding='utf-8',
 )
 case = next((arg.split('=', 1)[1] for arg in args if arg.startswith('--mock-case=')), 'normal')
@@ -271,6 +286,49 @@ async def test_codex_stdin_file_output_and_command(
     assert "".join(lines) == result.raw_stdout
     assert not output_path.exists() and not output_path.parent.exists()
     assert extra_args == ["--mock-extra", "two words"]
+
+
+@pytest.mark.parametrize("engine", ["codex", "agy"])
+@pytest.mark.parametrize("mode", list(AgentMode))
+async def test_only_codex_detaches_desktop_context_and_preserves_permissions(
+    tmp_path: Path, mock_clis, monkeypatch, engine, mode
+) -> None:
+    desktop = {
+        "CODEX_APP_RUNTIME_CLI_PATH": "stale-runtime",
+        "CODEX_APP_TOOLS_PIPE_PATH": "stale-tools-pipe",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "Codex Desktop",
+        "CODEX_WINDOWS_REGISTERED_CORE": "1",
+        "CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY": "stale-package",
+        "CODEX_THREAD_ID": "parent-thread",
+        "CODEX_SESSION_ID": "parent-session",
+        "CODEX_TOOL_CALL_ID": "parent-tool-call",
+    }
+    preserved = {
+        "OPENAI_API_KEY": "test-openai-key",
+        "CODEX_API_KEY": "test-codex-key",
+        "CODEX_HOME": str(tmp_path / "codex home"),
+        "CODEX_PERMISSION_PROFILE": "test-permission-profile",
+        "CODEX_TASK_WORKSPACE_VERIFYING_IDENTITY": "test-workspace-identity",
+        "HTTPS_PROXY": "http://example.test:3128",
+        "PATH": os.environ["PATH"],
+    }
+    original = desktop | preserved
+    for name, value in original.items():
+        monkeypatch.setenv(name, value)
+    # Windows normalizes names; also cover mixed-case inheritance on Unix.
+    monkeypatch.setenv("cOdEx_ApP_ToOlS_PiPe_PaTh", desktop["CODEX_APP_TOOLS_PIPE_PATH"])
+    adapter = CodexAdapter() if engine == "codex" else AgyAdapter()
+    result = await adapter.run("hello", tmp_path, mode, extra_args=["--mock-env-probe"])
+    assert result.success
+    invocation = json.loads((tmp_path / f"{engine}-invocation.json").read_text(encoding="utf-8"))
+    child = invocation["environment"]
+    assert {key: child[key] for key in preserved} == preserved
+    if engine == "codex":
+        assert not desktop.keys() & child.keys()
+    else:
+        assert {key: child[key] for key in desktop} == desktop
+    assert {name: os.environ[name] for name in original} == original
+    assert os.environ["cOdEx_ApP_ToOlS_PiPe_PaTh"] == desktop["CODEX_APP_TOOLS_PIPE_PATH"]
 
 
 @pytest.mark.parametrize(
