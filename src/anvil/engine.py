@@ -208,7 +208,11 @@ class TaskEngine:
                 model=model,
                 first_token_timeout_sec=limits.first_token_timeout_sec,
                 total_timeout_sec=limits.task_timeout_sec,
-                extra_args=route.extra_args,
+                extra_args=(
+                    route.escalate_extra_args
+                    if round_num >= 2 and route.escalate_extra_args is not None
+                    else route.extra_args
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - external adapter boundary; audit failed calls
             result = AdapterResult(

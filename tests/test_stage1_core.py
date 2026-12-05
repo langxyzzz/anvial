@@ -240,6 +240,7 @@ def test_invalid_project_config_has_clear_error(
         {"execution": {"max_concurrent_builds": 0}},
         {"roles": {"developer": {"engine": "unknown"}}},
         {"roles": {"new_role": {"model": "missing-engine"}}},
+        {"roles": {"developer": {"escalate_extra_args": "not-a-list"}}},
         {"project": {"test_file_patterns": "tests/**"}},
         {"project": {"test_target_format": "invalid"}},
         {"project": {"build_cmd": "   "}},

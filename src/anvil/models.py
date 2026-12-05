@@ -43,6 +43,8 @@ class RoleConfig(_Model):
     escalate_engine: str | None = None
     escalate_model: str | None = None
     extra_args: list[str] = Field(default_factory=list)
+    # None keeps existing arguments; [] explicitly sends no escalation arguments.
+    escalate_extra_args: list[str] | None = None
 
 
 class ExecutionConfig(_Model):

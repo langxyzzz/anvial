@@ -18,3 +18,20 @@
 uv sync --extra dev
 uv run pytest
 ```
+
+## 引擎专用参数
+
+`extra_args` 配置主引擎的 CLI 参数。`escalate_extra_args` 配置第二轮及后续调用的参数：
+缺省或为 `null` 时沿用 `extra_args`；设置为 `[]` 时不传额外参数，适合切换到不同 CLI 的备用引擎。
+
+例如，已通过 [MXC 兼容验证](https://learn.chatgpt.com/docs/windows/windows-sandbox)的 Windows 项目，
+可以在 `.pipeline/project_config.yaml` 中分别配置 Codex 沙箱参数与 AGY 备用参数：
+
+```yaml
+roles:
+  developer:
+    engine: codex
+    extra_args: ["-c", "windows.sandbox=mxc"]
+    escalate_engine: agy
+    escalate_extra_args: []
+```

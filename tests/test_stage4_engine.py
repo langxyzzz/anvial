@@ -575,7 +575,11 @@ async def test_every_readonly_role_is_guarded(repo: Path, role: str):
     assert git(repo, "status", "--porcelain") == ""
 
 
-async def test_build_fix_escalates_from_second_round(repo: Path):
+@pytest.mark.parametrize("escalate_engine", ["agy", "codex"])
+@pytest.mark.parametrize("escalate_extra_args", [None, []])
+async def test_build_fix_escalates_from_second_round(
+    repo: Path, escalate_engine: str, escalate_extra_args: list[str] | None
+):
     fake = FakeAdapter(
         [
             Reply("功能纵切", fence()),
@@ -586,12 +590,20 @@ async def test_build_fix_escalates_from_second_round(repo: Path):
         ]
     )
     cfg = config()
-    cfg.roles["developer"].escalate_engine = "agy"
+    cfg.roles["developer"].escalate_engine = escalate_engine
     cfg.roles["developer"].escalate_model = "strong-model"
+    cfg.roles["developer"].extra_args = ["-c", "windows.sandbox=mxc"]
+    cfg.roles["developer"].escalate_extra_args = escalate_extra_args
     task = engine(repo, fake, cfg)
     assert (await task.run()).stage == TaskStage.APPROVED
     assert fake.calls[2]["engine"] == "codex"
-    assert fake.calls[3]["engine"] == "agy" and fake.calls[3]["model"] == "strong-model"
+    assert fake.calls[3]["engine"] == escalate_engine
+    assert fake.calls[3]["model"] == "strong-model"
+    assert fake.calls[2]["extra_args"] == ["-c", "windows.sandbox=mxc"]
+    expected_args = (
+        cfg.roles["developer"].extra_args if escalate_extra_args is None else escalate_extra_args
+    )
+    assert fake.calls[3]["extra_args"] == expected_args
 
 
 @pytest.mark.parametrize("guard", ["qa", "dev"])
