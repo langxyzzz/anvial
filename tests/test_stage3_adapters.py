@@ -343,7 +343,17 @@ async def test_agy_stdin_ndjson_and_command(tmp_path: Path, mock_clis, mode) -> 
         *extras,
     ]
     stdin_event = json.loads(invocation["stdin"].strip())
-    assert stdin_event == {"event": "user", "message": {"role": "user", "content": prompt}}
+    assert stdin_event["event"] == "user" and stdin_event["message"]["role"] == "user"
+    content = stdin_event["message"]["content"]
+    assert content.endswith(prompt)
+    assert "--dangerously-skip-permissions" not in invocation["args"]
+    if mode == AgentMode.READ_ONLY:
+        assert "list_dir、view_file、grep_search、find_by_name" in content
+        assert "不要调用 run_command" in content
+    else:
+        assert "write_to_file、replace_file_content、multi_replace_file_content" in content
+        assert "仅可编辑本次角色指令允许的文件" in content
+        assert "编译和测试由编排器执行" in content
     assert prompt not in invocation["args"]
     assert result.success and result.exit_code == 0
     assert result.final_text == "AGY 最终消息"
@@ -615,3 +625,33 @@ async def test_agy_and_doctor_parse_event_result_response_dict(tmp_path: Path, m
     monkeypatch.setattr(agy_module, "run_subprocess_streaming", fake_err_proc)
     err_res = await AgyAdapter().run("hi", tmp_path, AgentMode.READ_ONLY)
     assert not err_res.success
+
+
+@pytest.mark.parametrize("stderr", ["", "headless mode auto-denied the command permission\n"])
+async def test_agy_empty_success_with_denied_actions_is_a_failure(tmp_path, monkeypatch, stderr):
+    from anvil.adapters import agy as agy_module
+    from anvil.process import ProcessResult
+
+    stdout = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "",
+                "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                "usage": {"total_tokens": 20405},
+            },
+        }
+    )
+
+    async def fake_proc(*args, **kwargs):
+        return ProcessResult(exit_code=0, stdout=stdout, stderr=stderr, duration_sec=0.2)
+
+    monkeypatch.setattr(AgyAdapter, "_command", lambda self: ["agy"])
+    monkeypatch.setattr(agy_module, "run_subprocess_streaming", fake_proc)
+    result = await AgyAdapter().run("inspect repository", tmp_path, AgentMode.READ_ONLY)
+    assert not result.success and result.exit_code == 0
+    assert result.final_text == "" and result.tokens == 20405
+    assert result.raw_stdout == stdout
+    assert result.raw_stderr.startswith(stderr)
+    assert "headless tool permission denied" in result.raw_stderr and "Bash" in result.raw_stderr

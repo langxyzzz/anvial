@@ -83,7 +83,36 @@ def _step_attributes(marker: re.Match[str]) -> tuple[int, bool]:
     return int(identifier), parallel == "true"
 
 
+def _unwrap_plan_fence(markdown: str) -> str | None:
+    """Unwrap one whole-response fence, never a code example within prose."""
+    lines = markdown.strip().splitlines(keepends=True)
+    if len(lines) < 2:
+        return None
+    opening = re.fullmatch(r"(?P<fence>`{3,}|~{3,})[a-zA-Z0-9_-]*[ \t]*", lines[0].rstrip("\r\n"))
+    if opening is None:
+        return None
+    fence = opening["fence"]
+    for index, line in enumerate(lines[1:], start=1):
+        closing = line.strip(" \t\r\n")
+        if len(closing) >= len(fence) and set(closing) == {fence[0]}:
+            if index == len(lines) - 1:
+                return "".join(lines[1:-1])
+            return None
+    return None
+
+
 def parse_steps(markdown: str) -> list[StepSpec]:
+    steps = _parse_steps(markdown)
+    if not steps:
+        unwrapped = _unwrap_plan_fence(markdown)
+        if unwrapped is not None:
+            steps = _parse_steps(unwrapped)
+    if not steps:
+        raise ProtocolParseError("No STEP blocks found; the step list must not be empty")
+    return steps
+
+
+def _parse_steps(markdown: str) -> list[StepSpec]:
     steps: list[StepSpec] = []
     seen_ids: set[int] = set()
     current: tuple[int, bool, int] | None = None
@@ -110,8 +139,6 @@ def parse_steps(markdown: str) -> list[StepSpec]:
             current = None
     if current is not None:
         raise ProtocolParseError(f"STEP id={current[0]} is missing END_STEP")
-    if not steps:
-        raise ProtocolParseError("No STEP blocks found; the step list must not be empty")
     return steps
 
 

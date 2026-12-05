@@ -16,6 +16,20 @@ from .base import (
     _usage,
 )
 
+_READ_ONLY_TOOLS = (
+    "AGY 非交互只读任务：检索仓库时仅使用 list_dir、view_file、grep_search、find_by_name 等"
+    "只读文件工具。不要调用 run_command、Bash、终端命令或需要交互式权限确认的工具。"
+    "自行完成必要的检索，不要启动或委派子代理，不要等待其他代理。"
+    "本次调用结束时务必直接输出结果文本，不要调用交互式提问或确认工具。\n\n"
+)
+_WORKSPACE_WRITE_TOOLS = (
+    "AGY 非交互写入任务：使用 list_dir、view_file、read_file、grep_search 等原生工具读取代码，"
+    "使用 write_to_file、replace_file_content、multi_replace_file_content 等原生文件工具编辑代码。"
+    "仅可编辑本次角色指令允许的文件。不要调用 run_command、Bash、终端命令、交互式提问或确认工具，"
+    "不要启动或委派子代理。编译和测试由编排器执行，不要自行运行。"
+    "本次调用结束时务必直接输出结果文本。\n\n"
+)
+
 
 class AgyAdapter(BaseCliAdapter):
     engine_name = "agy"
@@ -31,10 +45,11 @@ class AgyAdapter(BaseCliAdapter):
         extra_args: list[str] | None = None,
         on_stream_line: Callable[[str], None] | None = None,
     ) -> AdapterResult:
+        mode = AgentMode(mode)
         agy_mode = {
             AgentMode.READ_ONLY: "plan",
             AgentMode.WORKSPACE_WRITE: "accept-edits",
-        }[AgentMode(mode)]
+        }[mode]
         cmd = self._command() + [
             "--input-format",
             "stream-json",
@@ -49,6 +64,8 @@ class AgyAdapter(BaseCliAdapter):
         if model != "default":
             cmd += ["--model", model]
         cmd += extra_args or []
+        prefix = _READ_ONLY_TOOLS if mode == AgentMode.READ_ONLY else _WORKSPACE_WRITE_TOOLS
+        prompt = prefix + prompt
         stdin_payload = (
             json.dumps(
                 {"event": "user", "message": {"role": "user", "content": prompt}},
@@ -69,6 +86,7 @@ class AgyAdapter(BaseCliAdapter):
         tokens = None
         cost = None
         failed = False
+        denied_actions: list = []
         for event in _json_events(result.stdout):
             text = _assistant_text(event)
             if text is not None:
@@ -82,6 +100,8 @@ class AgyAdapter(BaseCliAdapter):
             if event_cost is not None:
                 cost = event_cost
             result_obj = event.get("result")
+            if isinstance(result_obj, dict) and isinstance(result_obj.get("denied_actions"), list):
+                denied_actions.extend(result_obj["denied_actions"])
             result_error = (
                 isinstance(result_obj, dict)
                 and str(result_obj.get("status", "")).upper() == "ERROR"
@@ -94,11 +114,18 @@ class AgyAdapter(BaseCliAdapter):
             )
         if final_text is None:
             final_text = "".join(assistant_parts) if assistant_parts else result.stdout
+        stderr = result.stderr
+        if denied_actions and not final_text.strip():
+            failed = True
+            detail = "AGY returned no final text; headless tool permission denied: " + json.dumps(
+                denied_actions, ensure_ascii=False
+            )
+            stderr = stderr + ("\n" if stderr and not stderr.endswith("\n") else "") + detail
         return AdapterResult(
             success=result.exit_code == 0 and not result.timed_out and not failed,
             final_text=final_text,
             raw_stdout=result.stdout,
-            raw_stderr=result.stderr,
+            raw_stderr=stderr,
             exit_code=result.exit_code,
             duration_sec=result.duration_sec,
             tokens=tokens,

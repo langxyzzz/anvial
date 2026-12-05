@@ -290,6 +290,58 @@ def test_parse_steps_preserves_order_bodies_and_parallel_default() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("```markdown", "```"), ("~~~md", "~~~"), ("```", "````"), ("~~~~text", "~~~~")],
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_parse_steps_unwraps_single_whole_response_fence(opening, closing, newline) -> None:
+    plan = (
+        "<!-- ANVIL:STEP id=3 parallel=true -->\n实现核心链路。\n<!-- ANVIL:END_STEP -->\n"
+        "<!-- ANVIL:STEP id=1 -->Second step<!-- ANVIL:END_STEP -->"
+    ).replace("\n", newline)
+    assert parse_steps(f" \n{opening}{newline}{plan}{newline}{closing}\n ") == parse_steps(plan)
+
+
+def test_wrapped_plan_still_ignores_embedded_code_examples() -> None:
+    example = "```html\n<!-- ANVIL:STEP id=999 -->示例<!-- ANVIL:END_STEP -->\n```"
+    plan = f"<!-- ANVIL:STEP id=1 -->\n实现：\n{example}\n<!-- ANVIL:END_STEP -->"
+    steps = parse_steps(f"````markdown\n{plan}\n````")
+    assert [(step.id, step.body) for step in steps] == [(1, f"实现：\n{example}")]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "示例：\n```markdown\n{plan}\n```",
+        "```markdown\n{plan}\n```\n说明文字",
+        "```markdown\n{plan}\n```\n```markdown\n{plan}\n```",
+        "```markdown\n{plan}\n~~~",
+        "````markdown\n{plan}\n```",
+        "```markdown\n{plan}\n```end",
+        "```markdown extra\n{plan}\n```",
+        "````markdown\n```markdown\n{plan}\n```\n````",
+        "```markdown\n没有步骤\n```",
+    ],
+)
+def test_plan_fence_fallback_rejects_examples_and_incomplete_wrappers(template) -> None:
+    plan = "<!-- ANVIL:STEP id=1 -->实现<!-- ANVIL:END_STEP -->"
+    with pytest.raises(ProtocolParseError, match="No STEP"):
+        parse_steps(template.format(plan=plan))
+
+
+@pytest.mark.parametrize(
+    ("plan", "reason"),
+    [
+        ("<!-- ANVIL:STEP id=1 -->未闭合", "missing END_STEP"),
+        ("<!-- ANVIL:STEP id=1 --><!-- ANVIL:END_STEP -->", "empty body"),
+    ],
+)
+def test_wrapped_plan_reports_original_validation_errors(plan, reason) -> None:
+    with pytest.raises(ProtocolParseError, match=reason):
+        parse_steps(f"```markdown\n{plan}\n```")
+
+
 @pytest.mark.parametrize("fence", ["```", "~~~", "````", "~~~~"])
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 def test_fenced_fake_markers_ignored_and_original_step_code_retained(
@@ -547,6 +599,53 @@ def test_task_store_state_spec_rounds_and_append_only_audit(tmp_path: Path) -> N
     lines = store.audit_path.read_text(encoding="utf-8").splitlines()
     assert [AuditRecord.model_validate_json(line) for line in lines] == [record, second]
     assert not list(store.task_dir.rglob("*.tmp"))
+
+
+@pytest.mark.parametrize("stderr", ["", "诊断信息\n第二行\n"])
+def test_task_store_writes_invocation_log_atomically(tmp_path: Path, monkeypatch, stderr) -> None:
+    store = TaskStore(tmp_path, "task")
+    path = store.task_dir / "logs/003_ANALYZE_analyst_agy.log"
+    final_text = "<!-- ANVIL:STEP id=1 -->\n结果 🚀\n<!-- ANVIL:END_STEP -->\n"
+    stdout = '{"event":"result"}\n'
+    events = []
+    original_fsync, original_replace = storage.os.fsync, storage.os.replace
+
+    def fsync(fd):
+        events.append("fsync")
+        original_fsync(fd)
+
+    def replace(source, destination):
+        assert Path(source).parent == path.parent
+        assert Path(destination) == path
+        events.append("replace")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(storage.os, "fsync", fsync)
+    monkeypatch.setattr(storage.os, "replace", replace)
+    assert (
+        store.write_invocation_log(3, "ANALYZE", "analyst", "agy", final_text, stderr, stdout)
+        == path
+    )
+    expected = "=== FINAL_TEXT ===\n" + final_text + "\n=== RAW_STDOUT ===\n" + stdout
+    if stderr:
+        expected += "\n=== STDERR ===\n" + stderr
+    assert path.read_bytes() == expected.encode("utf-8")
+    assert events == ["fsync", "replace"]
+    assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("index", [0, -1, True, 1.5])
+def test_invocation_log_rejects_invalid_index(tmp_path: Path, index) -> None:
+    with pytest.raises(ValueError, match="invocation_index"):
+        TaskStore(tmp_path, "task").write_invocation_log(index, "ANALYZE", "analyst", "agy", "")
+
+
+@pytest.mark.parametrize("label", ["stage", "role", "engine"])
+def test_invocation_log_rejects_path_traversal(tmp_path: Path, label) -> None:
+    arguments = {"stage": "ANALYZE", "role": "analyst", "engine": "agy", "final_text": ""}
+    arguments[label] = "../outside"
+    with pytest.raises(ValueError, match=label):
+        TaskStore(tmp_path, "task").write_invocation_log(1, **arguments)
 
 
 @pytest.mark.parametrize(

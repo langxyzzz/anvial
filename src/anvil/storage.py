@@ -128,6 +128,33 @@ class TaskStore:
     def write_spec(self, content: str) -> None:
         atomic_write_text(self.spec_path, content)
 
+    def write_invocation_log(
+        self,
+        invocation_index: int,
+        stage: str,
+        role: str,
+        engine: str,
+        final_text: str,
+        raw_stderr: str = "",
+        raw_stdout: str = "",
+    ) -> Path:
+        if (
+            isinstance(invocation_index, bool)
+            or not isinstance(invocation_index, int)
+            or invocation_index < 1
+        ):
+            raise ValueError("invocation_index must be a positive integer")
+        for label, value in (("stage", stage), ("role", role), ("engine", engine)):
+            _validate_filename(value, label)
+        path = self.task_dir / "logs" / f"{invocation_index:03d}_{stage}_{role}_{engine}.log"
+        content = "=== FINAL_TEXT ===\n" + final_text
+        if raw_stdout:
+            content += "\n=== RAW_STDOUT ===\n" + raw_stdout
+        if raw_stderr:
+            content += "\n=== STDERR ===\n" + raw_stderr
+        atomic_write_text(path, content)
+        return path
+
     def _round_artifact_path(self, round_num: int, filename: str) -> Path:
         if isinstance(round_num, bool) or not isinstance(round_num, int) or round_num < 1:
             raise ValueError("round_num must be a positive integer")

@@ -221,7 +221,26 @@ class TaskEngine:
             )
         self.state.total_cost_usd += max(0.0, result.cost_usd or 0.0)
         self._save()
-        await self._audit(role, engine, model, result, result.final_text[-2000:])
+        log_path = self.store.write_invocation_log(
+            self.state.total_invocations,
+            self.state.stage.value,
+            role,
+            engine,
+            result.final_text,
+            result.raw_stderr,
+            result.raw_stdout,
+        )
+        summary = " ".join(result.final_text.split())[:160]
+        if not summary:
+            summary = "(empty final_text)"
+            if result.raw_stderr:
+                summary += " " + " ".join(result.raw_stderr.split())[:160]
+        if not result.success or result.exit_code != 0 or result.timed_out:
+            summary += f" | exit_code={result.exit_code}"
+            if result.timed_out:
+                summary += f" timeout_kind={result.timeout_kind or 'unknown'}"
+        summary += f" | log={log_path.relative_to(self.project_root).as_posix()}"
+        await self._audit(role, engine, model, result, summary)
         if await self.git.current_branch() != self.state.task_branch:
             # Never reset another branch, even if an agent checked it out.
             await self._pause(f"{role} switched away from the task branch")

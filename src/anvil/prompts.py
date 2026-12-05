@@ -2,9 +2,13 @@
 
 from anvil.models import StepSpec
 
-_READ_ONLY = "只读角色：严禁修改、新建、删除任何文件，严禁 Git 提交。全部产物仅输出到 stdout。"
+_READ_ONLY = (
+    "只读角色：严禁修改、新建、删除任何文件，严禁 Git 提交。全部产物仅输出到 stdout。"
+    "请直接输出最终结果文本，不要向用户发起交互式确认，不要用最外层 Markdown 代码块包裹整个输出。"
+)
 _WRITE = "仅执行本次指令，禁止 Git 提交、切换分支或修改 .pipeline/。由编排器负责门禁与提交。"
-_STEPS = """严格输出以下 HTML 注释围栏（不要包在 Markdown 代码块内），id 为唯一正整数：
+_STEPS = """请直接输出最终结果文本，不要向用户发起交互式确认，不要用最外层 Markdown 代码块包裹整个输出。
+严格输出以下 HTML 注释围栏，id 为唯一正整数：
 <!-- ANVIL:STEP id=1 parallel=false -->
 【目标】可验收的功能目标
 【涉及文件】相关文件

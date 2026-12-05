@@ -203,6 +203,14 @@ async def test_happy_path_real_gates_events_and_artifacts(repo: Path):
         "APPROVED",
     ]
     records = audits(repo)
+    agent_records = [r for r in records if r["role"] != "orchestrator"]
+    logs = sorted((task.store.task_dir / "logs").glob("*.log"))
+    assert len(logs) == state.total_invocations
+    for index, (record, log) in enumerate(zip(agent_records, logs, strict=True), start=1):
+        assert log.name == f"{index:03d}_{record['stage']}_{record['role']}_{record['engine']}.log"
+        assert "=== FINAL_TEXT ===\n" in log.read_text(encoding="utf-8")
+        assert record["summary"] and "\n" not in record["summary"]
+        assert f"log={log.relative_to(repo).as_posix()}" in record["summary"]
     assert {r["summary"].split(":")[0] for r in records if r["role"] == "orchestrator"} >= {
         "baseline",
         "build",
@@ -518,8 +526,33 @@ async def test_plan_format_retries_are_bounded(repo: Path):
     )
     task = engine(repo, fake)
     assert (await task.run()).stage == TaskStage.PAUSED
+    assert len(list((task.store.task_dir / "logs").glob("*.log"))) == 3
     assert "2 retries" in task.state.pause_reason
     assert len(fake.calls) == 3
+
+
+async def test_wrapped_plan_resumes_format_failure_and_stops_for_human_approval(repo: Path):
+    fake = FakeAdapter([Reply("功能纵切", "bad")] * 3)
+    task = engine(repo, fake)
+    assert (await task.run()).stage == TaskStage.PAUSED
+    first_log = task.store.task_dir / "logs/001_ANALYZE_analyst_agy.log"
+    original_bytes = first_log.read_bytes()
+
+    async def decline(path):
+        assert path.read_text(encoding="utf-8") == f"```markdown\n{fence()}\n```"
+        return False
+
+    fake = FakeAdapter([Reply("功能纵切", f"```markdown\n{fence()}\n```")])
+    resumed = TaskEngine(
+        repo, "task4", config(), adapter_factory=fake.factory, approval_callback=decline
+    )
+    state = await resumed.resume()
+    assert state.stage == TaskStage.PAUSED
+    assert state.pause_reason == "Human approval declined"
+    assert state.total_invocations == 4
+    assert first_log.read_bytes() == original_bytes
+    assert (task.store.task_dir / "logs/004_ANALYZE_analyst_agy.log").is_file()
+    assert len(fake.calls) == 1 and not fake.replies
 
 
 async def test_plan_format_retry_carries_error_and_recovers(repo: Path):
@@ -830,6 +863,47 @@ async def test_failed_adapter_is_audited_and_paused(repo: Path):
     assert task.state.total_invocations == 1 and task.state.total_cost_usd == 0.1
     record = next(r for r in audits(repo) if r["role"] == "analyst")
     assert record["exit_code"] == 1
+    assert "exit_code=1" in record["summary"]
+    log = task.store.task_dir / "logs/001_ANALYZE_analyst_agy.log"
+    assert "=== STDERR ===\nfake CLI failed" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("failure", ["empty", "exception", "timeout"])
+async def test_empty_and_failed_agent_responses_have_diagnostic_logs(
+    repo: Path, monkeypatch, failure
+):
+    task = engine(repo, FakeAdapter([]))
+
+    async def run(*args, **kwargs):
+        if failure == "exception":
+            raise OSError("CLI 启动失败")
+        return AdapterResult(
+            success=failure == "empty",
+            final_text="",
+            raw_stdout='{"event":"result","response":""}\n',
+            raw_stderr="等待超时" if failure == "timeout" else "",
+            exit_code=-1 if failure == "timeout" else 0,
+            duration_sec=0.01,
+            timed_out=failure == "timeout",
+            timeout_kind="first_token" if failure == "timeout" else None,
+        )
+
+    monkeypatch.setattr(FakeAdapter, "run", run)
+    # Empty successful output reaches the format retry limit; failures pause immediately.
+    assert (await task.run()).stage == TaskStage.PAUSED
+    record = next(r for r in audits(repo) if r["role"] == "analyst")
+    assert record["summary"].startswith("(empty final_text)")
+    log = task.store.task_dir / "logs/001_ANALYZE_analyst_agy.log"
+    content = log.read_text(encoding="utf-8")
+    if failure == "empty":
+        assert '=== RAW_STDOUT ===\n{"event":"result","response":""}' in content
+        assert "=== STDERR ===" not in content
+    elif failure == "exception":
+        assert "exit_code=-1" in record["summary"]
+        assert "=== STDERR ===\nCLI 启动失败" in content
+    else:
+        assert "exit_code=-1 timeout_kind=first_token" in record["summary"]
+        assert "=== STDERR ===\n等待超时" in content
 
 
 async def test_preflight_crash_after_ref_creation_reuses_only_baseline_branch(

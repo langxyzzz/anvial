@@ -24,6 +24,8 @@ from anvil.events import AnvilEvent, EventBus
 from anvil.git_ops import GitOps
 from anvil.models import TaskStage, TaskState
 from anvil.protocol import extract_spec_block, parse_steps
+from anvil.queue import TaskQueue
+from anvil.registry import ProjectRegistry
 from anvil.storage import (
     ProjectLock,
     ProjectLockError,
@@ -34,9 +36,16 @@ from anvil.storage import (
 )
 
 app = typer.Typer(name="anvil", help="Anvil — 多 Agent 闭环研发编排工作台")
+project_app = typer.Typer(help="管理全局注册的本地项目")
+queue_app = typer.Typer(help="管理并串行执行单项目工单队列")
+app.add_typer(project_app, name="project")
+app.add_typer(queue_app, name="queue")
 console = Console(markup=False, highlight=False)
 ProjectOption = Annotated[
     Path, typer.Option("--project", exists=True, file_okay=False, resolve_path=True)
+]
+QueueProjectOption = Annotated[
+    str, typer.Option("--project", help="已注册的 project_id 或本地项目目录路径")
 ]
 
 
@@ -247,7 +256,9 @@ def _approval_callback(auto_approve: bool):
     return approve
 
 
-async def _execute_task(project: Path, task_id: str, *, resume: bool, auto_approve: bool) -> None:
+async def _execute_task(
+    project: Path, task_id: str, *, resume: bool, auto_approve: bool
+) -> TaskState:
     store = _existing_store(project, task_id)
     if not resume:
         with ProjectLock(project):
@@ -281,6 +292,7 @@ async def _execute_task(project: Path, task_id: str, *, resume: bool, auto_appro
     if state.pause_reason:
         console.print(f"挂起原因: {state.pause_reason}")
         console.print(f"恢复: anvil resume {task_id}")
+    return state
 
 
 @app.command()
@@ -546,6 +558,147 @@ def chat(
     """与 Codex / AGY 只读澄清需求，/start 后由外壳原子冻结工单。"""
     with _cli_errors():
         asyncio.run(_chat(project.resolve(), engine.value, task_id))
+
+
+@project_app.command("add")
+def project_add(
+    path: Annotated[Path, typer.Argument()] = Path("."),
+    project_id: Annotated[str | None, typer.Option("--id")] = None,
+) -> None:
+    """将本地项目目录注册到全局项目注册表。"""
+    with _cli_errors():
+        entry = ProjectRegistry().add(path, project_id=project_id)
+        console.print(f"已注册项目: {entry.project_id} -> {entry.path}")
+
+
+@project_app.command("list")
+def project_list() -> None:
+    """列出全局注册表中的全部本地项目。"""
+    with _cli_errors():
+        entries = ProjectRegistry().list_all()
+        if not entries:
+            console.print("当前暂无已注册项目。")
+            return
+        table = Table("Project ID", "Path", "Exists")
+        for entry in entries:
+            exists = Path(entry.path).is_dir()
+            table.add_row(
+                entry.project_id,
+                entry.path,
+                "YES" if exists else "NO",
+                style=None if exists else "red",
+            )
+        console.print(table)
+
+
+@project_app.command("remove")
+def project_remove(project_id: str) -> None:
+    """从全局注册表移除项目（不删除磁盘上的项目代码）。"""
+    with _cli_errors():
+        entry = ProjectRegistry().remove(project_id)
+        console.print(f"已移除项目注册: {entry.project_id} ({entry.path})；磁盘文件未删除。")
+
+
+async def _run_queue(project_root: Path, *, auto_approve: bool) -> None:
+    queue = TaskQueue(project_root)
+    processed = 0
+    while True:
+        item = queue.dequeue_next()
+        if item is None:
+            if processed == 0:
+                console.print("当前队列中没有待执行的 PENDING 工单。")
+            else:
+                console.print(f"队列消费完成，共处理 {processed} 个工单。")
+            return
+        processed += 1
+        console.print(f"开始执行队列工单: {item.task_id}")
+        try:
+            state = await _execute_task(
+                project_root, item.task_id, resume=False, auto_approve=auto_approve
+            )
+        except Exception:
+            try:
+                queue.mark_status(item.task_id, "FAILED")
+            except Exception:
+                pass
+            raise
+        if state.stage == TaskStage.APPROVED:
+            queue.mark_status(item.task_id, "DONE")
+            continue
+        if state.stage == TaskStage.PAUSED:
+            queue.mark_status(item.task_id, "PAUSED")
+            console.print(
+                f"工单 {item.task_id} 已挂起（PAUSED），队列已停止消费，等待人工介入；剩余 PENDING 工单已保留。"
+            )
+            return
+        queue.mark_status(item.task_id, "FAILED")
+        raise ValueError(
+            f"工单 {item.task_id} 结束于非预期阶段 {state.stage.value}，已标记为 FAILED 并中止队列消费"
+        )
+
+
+@queue_app.command("add")
+def queue_add(
+    task_id: str,
+    project: QueueProjectOption = ".",
+) -> None:
+    """将已创建工单加入项目执行队列。"""
+    with _cli_errors():
+        project_root = ProjectRegistry().resolve_project(project)
+        item = TaskQueue(project_root).enqueue(task_id)
+        console.print(f"已入队: {item.task_id} ({item.status}) -> {project_root}")
+
+
+@queue_app.command("list")
+def queue_list(
+    project: QueueProjectOption = ".",
+) -> None:
+    """列出项目工单队列状态。"""
+    with _cli_errors():
+        project_root = ProjectRegistry().resolve_project(project)
+        items = TaskQueue(project_root).list_items()
+        if not items:
+            console.print("当前项目工单队列为空。")
+            return
+        table = Table("Task ID", "Status", "Enqueued At")
+        status_styles = {
+            "PENDING": None,
+            "RUNNING": "cyan",
+            "DONE": "green",
+            "PAUSED": "yellow",
+            "FAILED": "red",
+        }
+        for item in items:
+            table.add_row(
+                item.task_id,
+                item.status,
+                item.enqueued_at,
+                style=status_styles.get(item.status),
+            )
+        console.print(table)
+
+
+@queue_app.command("remove")
+def queue_remove(
+    task_id: str,
+    project: QueueProjectOption = ".",
+) -> None:
+    """从项目工单队列移除指定工单。"""
+    with _cli_errors():
+        project_root = ProjectRegistry().resolve_project(project)
+        item = TaskQueue(project_root).remove(task_id)
+        console.print(f"已移出队列: {item.task_id} ({item.status})")
+
+
+@queue_app.command("run")
+def queue_run(
+    project: QueueProjectOption = ".",
+    auto_approve: Annotated[bool, typer.Option("--auto-approve")] = False,
+) -> None:
+    """按入队顺序串行执行队列中的 PENDING 工单。"""
+    with _cli_errors():
+        project_root = ProjectRegistry().resolve_project(project)
+        asyncio.run(_run_queue(project_root, auto_approve=auto_approve))
 
 
 if __name__ == "__main__":

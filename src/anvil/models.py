@@ -3,7 +3,7 @@
 from enum import Enum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _Model(BaseModel):
@@ -140,3 +140,57 @@ class AuditRecord(_Model):
     cost_usd: float | None = Field(default=None, ge=0)
     tokens: int | None = Field(default=None, ge=0)
     summary: str = ""
+
+
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)}
+)
+
+
+def validate_project_id(value: str) -> str:
+    """Validate a cross-platform, whitespace-free single-segment project identifier."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(char.isspace() for char in value)
+        or value in {".", ".."}
+        or value.rstrip(" .") != value
+        or any(char in value for char in '/\\:<>"|?*')
+        or any(ord(char) < 32 for char in value)
+        or value.split(".")[0].upper() in _WINDOWS_DEVICE_NAMES
+    ):
+        raise ValueError(
+            f"Invalid project_id {value!r}: must be a non-empty identifier without "
+            "whitespace, path separators, control/illegal filename characters, "
+            "trailing dots, or reserved Windows device names"
+        )
+    return value
+
+
+class ProjectEntry(_Model):
+    project_id: str
+    path: str
+    registered_at: str
+
+    @field_validator("project_id")
+    @classmethod
+    def _validate_project_id(cls, value: str) -> str:
+        return validate_project_id(value)
+
+
+class ProjectRegistryData(_Model):
+    projects: dict[str, ProjectEntry] = Field(default_factory=dict)
+
+
+QueueStatus = Literal["PENDING", "RUNNING", "DONE", "PAUSED", "FAILED"]
+
+
+class QueueItem(_Model):
+    task_id: str = Field(min_length=1)
+    enqueued_at: str
+    status: QueueStatus = "PENDING"
+
+
+class TaskQueueData(_Model):
+    items: list[QueueItem] = Field(default_factory=list)
