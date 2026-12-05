@@ -6,7 +6,7 @@ _READ_ONLY = (
     "只读角色：严禁修改、新建、删除任何文件，严禁 Git 提交。全部产物仅输出到 stdout。"
     "请直接输出最终结果文本，不要向用户发起交互式确认，不要用最外层 Markdown 代码块包裹整个输出。"
 )
-_WRITE = "仅执行本次指令，禁止 Git 提交、切换分支或修改 .pipeline/。由编排器负责门禁与提交。"
+_WRITE = "仅执行本次指令，禁止 Git 提交、切换分支或修改 .pipeline/。严禁在沙箱内运行全量测试套件（如全量 pytest，易触发沙箱阻塞），仅做语法编译或最小局部校验，完整测试与门禁由编排器在沙箱外执行。"
 _STEPS = """请直接输出最终结果文本，不要向用户发起交互式确认，不要用最外层 Markdown 代码块包裹整个输出。
 严格输出以下 HTML 注释围栏，id 为唯一正整数：
 <!-- ANVIL:STEP id=1 parallel=false -->
@@ -83,7 +83,7 @@ def build_build_fix_prompt(spec_md: str, build_error_tail: str) -> str:
 def build_qa_plan_prompt(spec_md: str, diff_stat: str, changed_files: list[str]) -> str:
     return (
         f"# qa_planner：测试场景规划\n{_READ_ONLY}\n"
-        "设计 2~4 个场景，优先 Mock 隔离单测，覆盖真实业务行为和边界；"
+        "优先合并为 1~2 个高密度 Mock 隔离单测场景（仅跨多模块复杂需求才拆至 3 个），覆盖真实业务行为和边界；"
         "每个场景写明测试文件、输入、预期和断言。不要执行测试或修改文件。\n"
         f"{_STEPS}\n## 过滤后变更摘要\n{diff_stat}\n"
         f"## 变更文件\n{_files(changed_files)}\n" + _spec(spec_md)
