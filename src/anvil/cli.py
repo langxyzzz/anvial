@@ -1,0 +1,552 @@
+"""Typer entry point and the read-only requirements conversation shell."""
+
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from anvil.adapters import AgentMode, get_adapter
+from anvil.config import init_default_project_config, load_merged_config
+from anvil.doctor import run_doctor
+from anvil.engine import TaskEngine
+from anvil.events import AnvilEvent, EventBus
+from anvil.git_ops import GitOps
+from anvil.models import TaskStage, TaskState
+from anvil.protocol import extract_spec_block, parse_steps
+from anvil.storage import (
+    ProjectLock,
+    ProjectLockError,
+    TaskStore,
+    _validate_filename,
+    atomic_write_text,
+    sha256_text,
+)
+
+app = typer.Typer(name="anvil", help="Anvil — 多 Agent 闭环研发编排工作台")
+console = Console(markup=False, highlight=False)
+ProjectOption = Annotated[
+    Path, typer.Option("--project", exists=True, file_okay=False, resolve_path=True)
+]
+
+
+@contextmanager
+def _cli_errors():
+    try:
+        yield
+    except subprocess.CalledProcessError as exc:
+        console.print(f"Git/命令失败: {exc.stderr or exc}", style="red")
+        raise typer.Exit(1) from exc
+    except (OSError, ValueError, ProjectLockError) as exc:
+        console.print(f"错误: {exc}", style="red")
+        raise typer.Exit(1) from exc
+
+
+def _task_path(project: Path, task_id: str) -> Path:
+    _validate_filename(task_id, "task_id")
+    tasks = project / ".pipeline" / "tasks"
+    path = tasks / task_id
+    # Do not read or write a task routed outside its project via a symlink.
+    if not path.resolve().is_relative_to((project / ".pipeline").resolve()):
+        raise ValueError("工单路径超出当前项目的 .pipeline 目录")
+    return path
+
+
+def _existing_store(project: Path, task_id: str) -> TaskStore:
+    path = _task_path(project, task_id)
+    if not path.is_dir():
+        raise ValueError(f"工单不存在: {task_id}")
+    return TaskStore(project, task_id)
+
+
+def _load_state(store: TaskStore) -> TaskState:
+    checkpoint = store.task_dir / "engine_checkpoint.json"
+    if checkpoint.exists():
+        data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        state = TaskState.model_validate(data.get("state") if isinstance(data, dict) else None)
+        if state.task_id != store.task_id:
+            raise ValueError("检查点的 task_id 与工单目录不一致")
+        return state
+    if store.state_path.exists():
+        return store.load_state()
+    if store.spec_path.is_file():
+        # Native handoff sessions may write only the frozen requirements file.
+        return TaskState(task_id=store.task_id, stage=TaskStage.INIT)
+    raise ValueError(f"工单缺少 state.json 和 01_req_spec.md: {store.task_id}")
+
+
+def _save_state(store: TaskStore, state: TaskState) -> None:
+    checkpoint = store.task_dir / "engine_checkpoint.json"
+    if checkpoint.exists():
+        data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        data["state"] = state.model_dump(mode="json")
+        if state.stage == TaskStage.ABORTED:
+            data["resume_stage"] = None
+        atomic_write_text(checkpoint, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    store.save_state(state)
+
+
+def _spec_text(text: str, *, require_block: bool = False) -> str:
+    block = extract_spec_block(text)
+    if require_block and block is None:
+        raise ValueError("Agent 必须输出 <!-- ANVIL:SPEC --> ... <!-- ANVIL:END_SPEC -->")
+    content = block if block is not None else text
+    if not content.strip():
+        raise ValueError("需求正文不能为空")
+    return content
+
+
+def _create_task(project: Path, task_id: str, content: str) -> TaskStore:
+    with ProjectLock(project):
+        path = _task_path(project, task_id)
+        if path.exists():
+            raise ValueError(f"工单已存在，冻结需求不可覆盖: {task_id}")
+        store = TaskStore(project, task_id)
+        store.write_spec(content)
+        store.save_state(
+            TaskState(task_id=task_id, stage=TaskStage.INIT, spec_sha256=sha256_text(content))
+        )
+    console.print(f"已冻结需求: {store.spec_path}")
+    return store
+
+
+def _read_clipboard() -> str:
+    """Use OS tools or the standard-library Tk interface, without dependencies."""
+    if sys.platform == "win32":
+        commands = [
+            [
+                "powershell",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                (
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                    "Get-Clipboard -Raw"
+                ),
+            ]
+        ]
+    elif sys.platform == "darwin":
+        commands = [["pbpaste"]]
+    else:
+        commands = [
+            ["wl-paste", "--no-newline"],
+            ["xclip", "-selection", "clipboard", "-o"],
+            ["xsel", "--clipboard", "--output"],
+        ]
+    for command in commands:
+        if shutil.which(command[0]) is None:
+            continue
+        try:
+            return subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            continue
+    try:
+        import tkinter
+
+        root = tkinter.Tk()
+        try:
+            root.withdraw()
+            return root.clipboard_get()
+        finally:
+            root.destroy()
+    except Exception as exc:  # Tk may be absent or have no display/clipboard owner.
+        raise ValueError("无法读取系统剪贴板；请使用 --spec-file 或 --spec") from exc
+
+
+@app.command()
+def doctor(live: Annotated[bool, typer.Option("--live")] = False) -> None:
+    """检查环境；--live 额外调用已安装的 Agent。"""
+    with _cli_errors():
+        checks = asyncio.run(run_doctor(check_live_cli=live))
+        table = Table("Check", "Status", "Detail", title="Anvil doctor")
+        for item in checks:
+            status = "PASS" if item.ok else "WARN" if item.warning else "FAIL"
+            style = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}[status]
+            table.add_row(item.name, status, item.detail, style=style)
+        console.print(table)
+        if any(not item.ok and not item.warning for item in checks):
+            raise typer.Exit(1)
+
+
+@app.command("init", hidden=True)
+@app.command("init-project")
+def init_project(
+    path: Annotated[
+        Path, typer.Option("--path", exists=True, file_okay=False, resolve_path=True)
+    ] = Path("."),
+) -> None:
+    """初始化项目配置和本地 Git 排除规则，保留已有配置。"""
+    with _cli_errors(), ProjectLock(path):
+        asyncio.run(GitOps(path).ensure_git_exclude())
+        config = init_default_project_config(path)
+        console.print(f"项目配置: {config}")
+
+
+@app.command("new")
+def new_task(
+    task_id: str,
+    spec_file: Annotated[Path | None, typer.Option("--spec-file", dir_okay=False)] = None,
+    from_clipboard: Annotated[bool, typer.Option("--from-clipboard")] = False,
+    spec: Annotated[str | None, typer.Option("--spec")] = None,
+    project: ProjectOption = Path("."),
+) -> None:
+    """从文件、剪贴板或文本创建工单并冻结需求。"""
+    if sum((spec_file is not None, from_clipboard, spec is not None)) != 1:
+        raise typer.BadParameter("请且仅请选择 --spec-file、--from-clipboard、--spec 之一")
+    with _cli_errors():
+        if spec_file is not None:
+            text = spec_file.read_text(encoding="utf-8-sig")
+        elif from_clipboard:
+            text = _read_clipboard()
+        else:
+            text = spec
+        _create_task(project.resolve(), task_id, _spec_text(text))
+        console.print(f"下一步: anvil run {task_id}")
+
+
+def _log_event(event: AnvilEvent) -> None:
+    payload = ", ".join(f"{key}={str(value)[:1000]}" for key, value in event.payload.items())
+    console.log(f"{event.task_id} | {event.event_type} | {payload}")
+
+
+def _approval_callback(auto_approve: bool):
+    async def approve(path: Path) -> bool:
+        if auto_approve:
+            return True  # TaskEngine still reparses the plan before developing.
+        console.print(f"请在 IDE 中检查或微调开发提示词: {path}")
+        while True:
+            try:
+                if not typer.confirm("输入 y 放行，n 挂起", default=False):
+                    return False
+            except (typer.Abort, KeyboardInterrupt, EOFError):
+                return False
+            try:
+                parse_steps(path.read_text(encoding="utf-8"))
+                return True
+            except (OSError, ValueError) as exc:
+                console.print(f"格式校验失败: {exc}；修改文件后可输入 y 重试。", style="red")
+
+    return approve
+
+
+async def _execute_task(project: Path, task_id: str, *, resume: bool, auto_approve: bool) -> None:
+    store = _existing_store(project, task_id)
+    if not resume:
+        with ProjectLock(project):
+            content = store.spec_path.read_text(encoding="utf-8")
+            if not content.strip():
+                raise ValueError("需求正文不能为空")
+            if (
+                not store.state_path.exists()
+                and not (store.task_dir / "engine_checkpoint.json").exists()
+            ):
+                store.save_state(
+                    TaskState(
+                        task_id=task_id, stage=TaskStage.INIT, spec_sha256=sha256_text(content)
+                    )
+                )
+    config = load_merged_config(project)
+    bus = EventBus()
+    bus.subscribe(_log_event)
+    engine = TaskEngine(
+        project_root=project,
+        task_id=task_id,
+        config=config,
+        event_bus=bus,
+        approval_callback=_approval_callback(auto_approve),
+    )
+    try:
+        state = await (engine.resume() if resume else engine.run())
+    finally:
+        bus.unsubscribe(_log_event)
+    console.print(f"{task_id}: {state.stage.value}")
+    if state.pause_reason:
+        console.print(f"挂起原因: {state.pause_reason}")
+        console.print(f"恢复: anvil resume {task_id}")
+
+
+@app.command()
+def run(
+    task_id: str,
+    project: ProjectOption = Path("."),
+    auto_approve: Annotated[bool, typer.Option("--auto-approve")] = False,
+) -> None:
+    """启动工单，默认在开发提示词生成后等待人工确认。"""
+    with _cli_errors():
+        asyncio.run(
+            _execute_task(project.resolve(), task_id, resume=False, auto_approve=auto_approve)
+        )
+
+
+@app.command()
+def resume(
+    task_id: str,
+    project: ProjectOption = Path("."),
+    auto_approve: Annotated[bool, typer.Option("--auto-approve")] = False,
+) -> None:
+    """恢复工单；引擎自动将挂起期间的手动修改提交为 wip(human)。"""
+    with _cli_errors():
+        asyncio.run(
+            _execute_task(project.resolve(), task_id, resume=True, auto_approve=auto_approve)
+        )
+
+
+@app.command()
+def status(
+    task_id: Annotated[str | None, typer.Argument()] = None,
+    project: ProjectOption = Path("."),
+) -> None:
+    """展示项目工单的阶段、轮次/步数、调用、费用与挂起原因。"""
+    with _cli_errors():
+        root = project.resolve()
+        if task_id is not None:
+            stores = [_existing_store(root, task_id)]
+        else:
+            tasks = root / ".pipeline" / "tasks"
+            stores = (
+                [
+                    _existing_store(root, path.name)
+                    for path in sorted(tasks.iterdir())
+                    if path.is_dir()
+                ]
+                if tasks.is_dir()
+                else []
+            )
+        table = Table("Task", "Stage", "Round / Step", "Calls", "Cost (USD)", "Pause reason")
+        for store in stores:
+            state = _load_state(store)
+            table.add_row(
+                state.task_id,
+                state.stage.value,
+                f"{state.current_round} / {state.current_step_index}",
+                str(state.total_invocations),
+                f"${state.total_cost_usd:.4f}",
+                state.pause_reason or "—",
+            )
+        console.print(table)
+        if not stores:
+            console.print("当前项目暂无工单。")
+
+
+async def _abort_task(project: Path, task_id: str) -> None:
+    with ProjectLock(project):
+        store = _existing_store(project, task_id)
+        state = _load_state(store)
+        if state.stage == TaskStage.ABORTED:
+            console.print(f"{task_id}: ABORTED")
+            return
+        if state.task_branch:
+            if not state.original_branch or not state.base_commit:
+                raise ValueError("工单缺少原分支或基线提交，无法安全中止")
+            git = GitOps(project)
+            branch = await git.current_branch()
+            task_exists = (await git._git("branch", "--list", state.task_branch)).strip()
+            if branch == state.original_branch and not task_exists:
+                pass  # Preflight crashed before creating the task branch.
+            else:
+                if branch != state.task_branch:
+                    raise ValueError("中止前请切换到工单分支")
+                original = (await git._git("rev-parse", state.original_branch)).strip()
+                if original != state.base_commit:
+                    raise ValueError("原分支已前进，无法按基线恢复；请先处理分支差异")
+                await git.abort_task(state.original_branch, state.base_commit, state.task_branch)
+        state.stage = TaskStage.ABORTED
+        state.pause_reason = None
+        _save_state(store, state)
+        console.print(f"{task_id}: ABORTED；审计日志保留在 {store.task_dir}")
+
+
+@app.command()
+def abort(
+    task_id: str,
+    project: ProjectOption = Path("."),
+    yes: Annotated[bool, typer.Option("--yes")] = False,
+) -> None:
+    """丢弃工单修改并恢复原分支，保留审计资料。"""
+    with _cli_errors():
+        root = project.resolve()
+        _existing_store(root, task_id)
+        if not yes and not typer.confirm(f"中止 {task_id} 并丢弃工单分支上的修改？", default=False):
+            console.print("已取消中止。")
+            return
+        asyncio.run(_abort_task(root, task_id))
+
+
+async def _finish_task(project: Path, task_id: str, squash: bool, message: str | None) -> None:
+    with ProjectLock(project):
+        store = _existing_store(project, task_id)
+        state = _load_state(store)
+        if state.stage != TaskStage.APPROVED:
+            raise ValueError("只有 APPROVED 工单可以 finish")
+        if not state.base_commit or not state.task_branch:
+            raise ValueError("工单缺少任务分支或基线提交")
+        git = GitOps(project)
+        if await git.current_branch() != state.task_branch:
+            raise ValueError("finish 前请切换到工单分支")
+        if not await git.is_clean():
+            raise ValueError("finish 需要干净的工作区，请先处理未提交修改")
+        head = await git.head_commit()
+        if state.last_safe_commit and head != state.last_safe_commit:
+            raise ValueError("终审后提交已变更，请重新确认任务结果")
+        if squash:
+            commit_message = message if message is not None else f"feat: {task_id}"
+            if not commit_message.strip():
+                raise ValueError("提交说明不能为空")
+            head = await git.finish_squash(state.base_commit, commit_message)
+            state.last_safe_commit = head
+            _save_state(store, state)
+        console.print(f"已完成 {task_id}: {head}")
+        console.print(f"下一步: 从 {state.task_branch} 向原分支提交 PR 或手动合并。")
+
+
+@app.command()
+def finish(
+    task_id: str,
+    project: ProjectOption = Path("."),
+    squash: Annotated[bool, typer.Option("--squash/--no-squash")] = True,
+    message: Annotated[str | None, typer.Option("--message")] = None,
+) -> None:
+    """收尾已通过终审的工单，默认将 WIP 压缩成一条整洁提交。"""
+    with _cli_errors():
+        asyncio.run(_finish_task(project.resolve(), task_id, squash, message))
+
+
+class ChatEngine(str, Enum):
+    codex = "codex"
+    agy = "agy"
+
+
+def _new_task_id(project: Path) -> str:
+    base = datetime.now().astimezone().strftime("task_%Y%m%d_%H%M")
+    task_id = base
+    suffix = 2
+    while _task_path(project, task_id).exists():
+        task_id = f"{base}_{suffix}"
+        suffix += 1
+    return task_id
+
+
+async def _chat(project: Path, engine: str, task_id: str | None) -> None:
+    if task_id is not None and _task_path(project, task_id).exists():
+        raise ValueError(f"工单已存在，冻结需求不可覆盖: {task_id}")
+    async with _chat_workspace(project, engine) as workspace:
+        await _chat_loop(project, workspace, engine, task_id)
+
+
+@asynccontextmanager
+async def _chat_workspace(project: Path, engine: str):
+    if engine == "codex":
+        yield project
+        return
+    # AGY's sandbox has no read-only mode flag in the adapter contract. Supply
+    # a detached copy of tracked and untracked source, including human edits.
+    # Copy file contents rather than linking back into the real project.
+    with TemporaryDirectory(prefix="anvil-chat-") as temporary:
+        workspace = Path(temporary)
+        files = await GitOps(project)._git(
+            "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+        )
+        for name in dict.fromkeys(files.split("\0")):
+            if not name:
+                continue
+            source = project / name
+            if source.is_file():
+                target = workspace / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+        await GitOps(workspace)._git("init", "--quiet")
+        yield workspace
+
+
+async def _chat_loop(project: Path, workspace: Path, engine: str, task_id: str | None) -> None:
+    adapter = get_adapter(engine)
+    history: list[dict[str, str]] = []
+    console.print("只读需求对话：/start 冻结需求，/quit 或 /exit 退出。")
+    while True:
+        try:
+            text = typer.prompt("你", default="", show_default=False, prompt_suffix="> ").strip()
+        except (typer.Abort, KeyboardInterrupt, EOFError):
+            return
+        if text in {"/quit", "/exit"}:
+            return
+        if not text:
+            continue
+        starting = text == "/start"
+        if starting and not history:
+            console.print("请先描述并确认需求，再输入 /start。")
+            continue
+        instruction = (
+            "用户已输入 /start。整理全部最终拍板的业务目标、边界条件、非目标和验收标准，"
+            "剔除已推翻的方案，不臆造未确认事项。仅输出一个未被 Markdown 代码块包裹的 "
+            "<!-- ANVIL:SPEC --> ... <!-- ANVIL:END_SPEC --> 块。由外壳写入，禁止自行落盘。"
+            if starting
+            else text
+        )
+        prompt = (
+            "你是 Anvil 需求澄清助手。保持只读，只查阅项目和讨论需求；禁止修改任何文件、"
+            "执行写操作或 Git 提交。当前是需求确认阶段。\n"
+            "以下 JSON 是此前的完整对话（保留最终确认与推翻的上下文）：\n"
+            + json.dumps(history, ensure_ascii=False)
+            + "\n当前用户请求：\n"
+            + instruction
+        )
+        result = await adapter.run(prompt=prompt, cwd=workspace, mode=AgentMode.READ_ONLY)
+        if not result.success or result.exit_code != 0 or result.timed_out:
+            console.print(f"Agent 调用失败: {result.raw_stderr or result.final_text}", style="red")
+            continue
+        if starting:
+            try:
+                content = _spec_text(result.final_text, require_block=True)
+            except ValueError as exc:
+                console.print(f"交接格式错误: {exc}；可输入 /start 重试。", style="red")
+                continue
+            chosen_id = task_id or _new_task_id(project)
+            _create_task(project, chosen_id, content)
+            console.print(f"下一步: anvil run {chosen_id}")
+            try:
+                start_now = typer.confirm(f"立即启动 anvil run {chosen_id}？", default=False)
+            except (typer.Abort, KeyboardInterrupt, EOFError):
+                return
+            if start_now:
+                await _execute_task(project, chosen_id, resume=False, auto_approve=False)
+            return
+        history.extend(
+            [
+                {"role": "user", "content": text},
+                {"role": "assistant", "content": result.final_text},
+            ]
+        )
+        console.print(result.final_text)
+
+
+@app.command()
+def chat(
+    project: ProjectOption = Path("."),
+    engine: Annotated[ChatEngine, typer.Option("--engine")] = ChatEngine.codex,
+    task_id: Annotated[str | None, typer.Option("--task-id")] = None,
+) -> None:
+    """与 Codex / AGY 只读澄清需求，/start 后由外壳原子冻结工单。"""
+    with _cli_errors():
+        asyncio.run(_chat(project.resolve(), engine.value, task_id))
+
+
+if __name__ == "__main__":
+    app()
