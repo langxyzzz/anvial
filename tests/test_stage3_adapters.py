@@ -72,6 +72,8 @@ if case == 'bad_schema':
 print('non-JSON progress line')
 print('{invalid json')
 if engine == 'codex':
+    if case == 'recovered_error':
+        emit({'type': 'error', 'message': 'Reconnecting... 2/5 (workspace routing discovery failed)'})
     emit({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'first answer'}})
     emit({'type': 'item.updated', 'item': {'type': 'agent_message', 'text': 'partial'}})
     emit({'type': 'item.completed', 'item': {'type': 'command_execution', 'text': 'tool output'}})
@@ -79,8 +81,11 @@ if engine == 'codex':
     if case == 'content':
         emit({'type': 'message', 'role': 'assistant', 'content': [
             {'type': 'output_text', 'text': 'content '}, {'type': 'text', 'text': '文本'}]})
-    emit({'type': 'turn.completed', 'usage': {
-        'input_tokens': 12, 'cached_input_tokens': 5, 'output_tokens': 3}, 'cost_usd': 0.125})
+    if case != 'unresolved_error':
+        emit({'type': 'turn.completed', 'usage': {
+            'input_tokens': 12, 'cached_input_tokens': 5, 'output_tokens': 3}, 'cost_usd': 0.125})
+    if case in ('unresolved_error', 'late_error'):
+        emit({'type': 'error', 'message': 'unresolved CLI failure'})
     emit({'usage': {'tokens': 'bad'}, 'cost_usd': 'NaN'})
     if case not in ('no_file', 'content'):
         output = Path(args[args.index('-o') + 1])
@@ -351,6 +356,22 @@ async def test_codex_fallback_and_empty_file(tmp_path: Path, mock_clis, case, ex
     assert "-m" not in invocation["args"]
     output = Path(invocation["args"][invocation["args"].index("-o") + 1])
     assert not output.parent.exists()
+
+
+@pytest.mark.parametrize(
+    ("case", "success"),
+    [("recovered_error", True), ("unresolved_error", False), ("late_error", False)],
+)
+async def test_codex_distinguishes_recovered_stream_errors_from_failures(
+    tmp_path: Path, mock_clis, case: str, success: bool
+) -> None:
+    result = await CodexAdapter().run(
+        "hello", tmp_path, AgentMode.READ_ONLY, extra_args=[f"--mock-case={case}"]
+    )
+    assert result.exit_code == 0
+    assert result.success is success
+    assert result.final_text == "文件中的最终消息\n"
+    assert '"type": "error"' in result.raw_stdout
 
 
 async def test_codex_cleans_temporary_output_when_process_raises(

@@ -93,7 +93,11 @@ class CodexAdapter(BaseCliAdapter):
                     tokens = event_tokens
                 if event_cost is not None:
                     cost = event_cost
-                failed |= event.get("type") in ("error", "turn.failed")
+                if event.get("type") in ("error", "turn.failed"):
+                    failed = True
+                elif event.get("type") == "turn.completed":
+                    # The CLI may emit reconnect errors before successfully finishing.
+                    failed = False
             try:
                 final_text = last_message.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
