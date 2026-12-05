@@ -124,6 +124,7 @@ class TaskState(_Model):
     disputed_scenarios: list[int] = Field(default_factory=list)
     deviation_notes: list[str] = Field(default_factory=list)
     total_cost_usd: float = Field(default=0.0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
     total_invocations: int = Field(default=0, ge=0)
     pause_reason: str | None = None
     spec_sha256: str | None = None

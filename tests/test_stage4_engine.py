@@ -8,12 +8,14 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import ValidationError
 
 from anvil import prompts
 from anvil.adapters import AdapterResult, AgentMode, BaseCliAdapter
-from anvil.engine import TaskEngine
+from anvil.engine import TaskEngine, _Checkpoint
 from anvil.events import EventBus
 from anvil.models import (
     ExecutionConfig,
@@ -22,7 +24,9 @@ from anvil.models import (
     ProjectConfig,
     StepSpec,
     TaskStage,
+    TaskState,
 )
+from anvil.process import ProcessResult
 from anvil.storage import ProjectLock, ProjectLockError, TaskStore
 
 
@@ -59,6 +63,7 @@ class Reply:
     action: Callable[[Path], None] | None = None
     cost: float | None = None
     success: bool = True
+    tokens: int | None = 10
 
 
 class FakeAdapter(BaseCliAdapter):
@@ -90,7 +95,7 @@ class FakeAdapter(BaseCliAdapter):
             exit_code=0 if reply.success else 1,
             duration_sec=0.01,
             cost_usd=reply.cost,
-            tokens=10,
+            tokens=reply.tokens,
         )
 
 
@@ -315,6 +320,253 @@ async def test_incremental_replan_keeps_completed_commit_and_deviations(repo: Pa
     assert git(repo, "log", "--oneline").count("step 1") == 1
 
 
+@pytest.mark.parametrize(
+    "reason, expected",
+    [
+        ("APP RUNTIME PROVISIONING SERVICE IS UNAVAILABLE", True),
+        ("runtime provisioning service failed", True),
+        ("Refusing Helper Fallback", True),
+        ("sandbox unavailable", True),
+        ("Sandbox Is Unavailable", True),
+        ("sandbox is not available", True),
+        ("sandbox initialization failed", True),
+        ("failed to initialize sandbox", True),
+        ("execution environment unavailable", True),
+        ("execution environment is unavailable", True),
+        ("本地执行环境受阻", True),
+        ("本地运行服务不可用", True),
+        ("执行环境不可用", True),
+        ("沙箱不可用", True),
+        ("技术库不支持原方案", False),
+        ("技术受阻", False),
+        ("unsupported", False),
+        ("unsupported sandbox option", False),
+        ("", False),
+    ],
+)
+def test_env_or_runtime_blocker_matches_infrastructure_only(reason: str, expected: bool):
+    assert TaskEngine._is_env_or_runtime_blocker(reason) is expected
+
+
+@pytest.mark.parametrize(
+    "escalate_engine, escalate_model, expected",
+    [
+        (None, None, False),
+        ("codex", None, False),
+        (None, "default", False),
+        ("codex", "default", False),
+        ("agy", None, True),
+        (None, "strong-model", True),
+        ("agy", "strong-model", True),
+    ],
+)
+def test_has_escalation_requires_a_different_engine_or_model(
+    escalate_engine: str | None, escalate_model: str | None, expected: bool
+):
+    task = TaskEngine.__new__(TaskEngine)
+    task.config = config()
+    route = task.config.roles["developer"]
+    route.escalate_engine = escalate_engine
+    route.escalate_model = escalate_model
+    route.escalate_extra_args = ["--fallback"]
+    assert task._has_escalation("developer") is expected
+
+
+def test_legacy_checkpoint_defaults_dev_step_escalated_to_false():
+    checkpoint = _Checkpoint.model_validate_json(
+        '{"state": {"task_id": "task4", "stage": "DEVELOP"}}'
+    )
+    assert checkpoint.dev_step_escalated is False
+    checkpoint.dev_step_escalated = True
+    assert _Checkpoint.model_validate_json(checkpoint.model_dump_json()).dev_step_escalated
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "app runtime provisioning service is unavailable\n" + "runtime detail; " * 20,
+        "本地执行环境受阻",
+    ],
+)
+@pytest.mark.parametrize(
+    "escalate_engine, escalate_model, escalate_extra_args",
+    [("agy", "strong-model", ["--fallback"]), ("agy", None, None), (None, "strong-model", [])],
+)
+async def test_develop_environment_failure_escalates_in_place_without_replan(
+    repo: Path,
+    reason: str,
+    escalate_engine: str | None,
+    escalate_model: str | None,
+    escalate_extra_args: list[str] | None,
+):
+    def blocked(root):
+        write("app.py", "PARTIAL = True\n")(root)
+        write("partial.py", "BROKEN = True\n")(root)
+
+    def finish(root):
+        assert (root / "app.py").read_text() == BAD_CODE
+        assert not (root / "partial.py").exists()
+        assert task.state.stage == TaskStage.DEVELOP
+        assert task.state.current_step_index == task.state.replan_rounds == 0
+        checkpoint = json.loads(task.checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint["dev_step_escalated"] is True
+        write("app.py", GOOD_CODE)(root)
+
+    replies = happy_replies()
+    replies[1:2] = [
+        Reply("切片开发", "<!-- ANVIL:REPLAN_NEEDED -->" + reason, action=blocked),
+        Reply("切片开发", action=finish),
+    ]
+    fake = FakeAdapter(replies)
+    cfg = config(max_replan_rounds=0)
+    route = cfg.roles["developer"]
+    route.model = "main-model"
+    route.escalate_engine = escalate_engine
+    route.escalate_model = escalate_model
+    route.extra_args = ["--primary"]
+    route.escalate_extra_args = escalate_extra_args
+    bus = EventBus()
+    events = []
+    bus.subscribe(events.append)
+    task = engine(repo, fake, cfg, event_bus=bus)
+
+    assert (await task.run()).stage == TaskStage.APPROVED
+    assert task.state.replan_rounds == 0
+    assert task._progress.dev_step_escalated is False
+    assert not fake.replies
+    assert not any("增量重规划" in call["prompt"] for call in fake.calls)
+    assert fake.calls[1]["engine"] == "codex"
+    assert fake.calls[1]["model"] == "main-model"
+    assert fake.calls[1]["extra_args"] == ["--primary"]
+    assert fake.calls[2]["engine"] == (escalate_engine or "codex")
+    assert fake.calls[2]["model"] == (escalate_model or "main-model")
+    assert fake.calls[2]["mode"] == AgentMode.WORKSPACE_WRITE
+    assert fake.calls[2]["extra_args"] == (
+        route.extra_args if escalate_extra_args is None else escalate_extra_args
+    )
+    escalations = [event for event in events if event.event_type == "engine_escalated"]
+    assert len(escalations) == 1
+    assert escalations[0].payload == {
+        "role": "developer",
+        "step_id": 1,
+        "from_engine": "codex",
+        "from_model": "main-model",
+        "to_engine": escalate_engine or "codex",
+        "to_model": escalate_model or "main-model",
+        "reason": reason.strip(),
+    }
+    assert not any(
+        event.event_type == "stage_changed" and event.payload["stage"] == "REPLAN"
+        for event in events
+    )
+    records = [record for record in audits(repo) if " escalated from " in record["summary"]]
+    assert len(records) == 1
+    record = records[0]
+    assert record["role"] == "orchestrator" and record["stage"] == "DEVELOP"
+    assert record["engine"] == (escalate_engine or "codex")
+    assert record["model"] == (escalate_model or "main-model")
+    assert record["exit_code"] == record["duration_sec"] == 0
+    assert "from codex/main-model to " in record["summary"]
+    assert record["summary"].endswith(" ".join(reason.split())[:160])
+    assert "\n" not in record["summary"]
+
+
+@pytest.mark.parametrize("max_replan_rounds", [0, 1])
+async def test_develop_escalated_environment_failure_falls_back_to_replan_or_pause(
+    repo: Path, max_replan_rounds: int
+):
+    blocked = Reply(
+        "切片开发",
+        "<!-- ANVIL:REPLAN_NEEDED -->sandbox unavailable",
+        action=write("partial.py", "BROKEN = True\n"),
+    )
+    replies = [happy_replies()[0], blocked, blocked]
+    if max_replan_rounds:
+        replies += [Reply("增量重规划", fence("改用其他方案")), *happy_replies()[1:]]
+    cfg = config(max_replan_rounds=max_replan_rounds)
+    cfg.roles["developer"].escalate_model = "strong-model"
+    fake = FakeAdapter(replies)
+    task = engine(repo, fake, cfg)
+    state = await task.run()
+    assert fake.calls[1]["engine"] == "codex"
+    assert fake.calls[2]["engine"] == "agy"
+    assert fake.calls[2]["model"] == "strong-model"
+    assert state.replan_rounds == max_replan_rounds
+    assert not (repo / "partial.py").exists()
+    assert not fake.replies
+    assert sum(" escalated from " in record["summary"] for record in audits(repo)) == 1
+    if max_replan_rounds:
+        assert state.stage == TaskStage.APPROVED
+        assert "增量重规划" in fake.calls[3]["prompt"]
+        assert fake.calls[4]["engine"] == "codex"
+        assert fake.calls[4]["model"] == "default"
+        assert task._progress.dev_step_escalated is False
+    else:
+        assert state.stage == TaskStage.PAUSED
+        assert "Incremental replan limit" in state.pause_reason
+        assert task._progress.resume_stage == TaskStage.DEVELOP
+        assert task._progress.dev_step_escalated is True
+
+
+@pytest.mark.parametrize("escalate_engine, escalate_model", [(None, None), ("codex", "default")])
+async def test_develop_environment_failure_without_different_route_replans(
+    repo: Path, escalate_engine: str | None, escalate_model: str | None
+):
+    cfg = config()
+    cfg.roles["developer"].escalate_engine = escalate_engine
+    cfg.roles["developer"].escalate_model = escalate_model
+    cfg.roles["developer"].escalate_extra_args = ["--fallback"]
+    fake = FakeAdapter(
+        [
+            happy_replies()[0],
+            Reply("切片开发", "<!-- ANVIL:REPLAN_NEEDED -->本地运行服务不可用"),
+            Reply("增量重规划", fence("替代方案")),
+            *happy_replies()[1:],
+        ]
+    )
+    task = engine(repo, fake, cfg)
+    assert (await task.run()).stage == TaskStage.APPROVED
+    assert task.state.replan_rounds == 1
+    assert "增量重规划" in fake.calls[2]["prompt"]
+    assert not any(" escalated from " in record["summary"] for record in audits(repo))
+    assert not fake.replies
+
+
+async def test_develop_escalation_survives_crash_and_resume(repo: Path):
+    def crash(root):
+        write("draft.py", "BROKEN = True\n")(root)
+        raise asyncio.CancelledError()
+
+    reason = "<!-- ANVIL:REPLAN_NEEDED -->sandbox is unavailable"
+    fake = FakeAdapter(
+        [happy_replies()[0], Reply("切片开发", reason), Reply("切片开发", action=crash)]
+    )
+    task = engine(repo, fake)
+    with pytest.raises(asyncio.CancelledError):
+        await task.run()
+    checkpoint = json.loads(task.checkpoint_path.read_text(encoding="utf-8"))
+    assert checkpoint["dev_step_escalated"] is True
+    assert checkpoint["state"]["stage"] == "DEVELOP"
+
+    def blocked_after_resume(root):
+        assert not (root / "draft.py").exists()
+
+    fake = FakeAdapter(
+        [
+            Reply("切片开发", reason, action=blocked_after_resume),
+            Reply("增量重规划", fence("替代方案")),
+            *happy_replies()[1:],
+        ]
+    )
+    resumed = engine(repo, fake)
+    assert (await resumed.resume()).stage == TaskStage.APPROVED
+    assert fake.calls[0]["engine"] == "agy"
+    assert "增量重规划" in fake.calls[1]["prompt"]
+    assert resumed.state.replan_rounds == 1
+    assert sum(" escalated from " in record["summary"] for record in audits(repo)) == 1
+    assert not fake.replies
+
+
 @pytest.mark.parametrize("analyst_conflict", [False, True])
 async def test_spec_conflict_pauses_and_discards_partial_only(repo: Path, analyst_conflict: bool):
     replies = [
@@ -340,6 +592,62 @@ async def test_spec_conflict_pauses_and_discards_partial_only(repo: Path, analys
     assert not (repo / "partial.py").exists()
     assert git(repo, "status", "--porcelain") == ""
     assert git(repo, "rev-parse", "HEAD") == state.last_safe_commit
+
+
+async def test_role_token_usage_accumulates_and_persists(tmp_path: Path):
+    fake = FakeAdapter(
+        [
+            Reply("token usage", tokens=1_400_000),
+            Reply("token usage", tokens=None),
+            Reply("token usage", tokens=5_230, success=False),
+            Reply("token usage", tokens=0),
+        ]
+    )
+    task = engine(tmp_path, fake)
+    task.state.task_branch = "anvil/task4"
+    task.git = Mock(
+        current_branch=AsyncMock(return_value="anvil/task4"),
+        head_commit=AsyncMock(return_value="safe"),
+        status_porcelain=AsyncMock(return_value=[]),
+    )
+    roles = ("analyst", "developer", "qa_executor", "analyst")
+    totals = (1_400_000, 1_400_000, 1_405_230, 1_405_230)
+    for role, expected in zip(roles, totals, strict=True):
+        await task._invoke_role(role, "token usage", AgentMode.READ_ONLY)
+        assert task.state.total_tokens == expected
+        assert task.store.load_state().total_tokens == expected
+        checkpoint = json.loads(task.checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint["state"]["total_tokens"] == expected
+
+    restored = engine(tmp_path, FakeAdapter([]))
+    restored._load()
+    assert restored.state.total_tokens == task.state.total_tokens
+    assert not fake.replies
+
+
+@pytest.mark.parametrize("filename", ["state.json", "engine_checkpoint.json"])
+def test_legacy_state_json_defaults_total_tokens_to_zero(tmp_path: Path, filename: str):
+    task = engine(tmp_path, FakeAdapter([]))
+    legacy = {
+        "task_id": "task4",
+        "stage": "INIT",
+        "total_cost_usd": 1.25,
+        "total_invocations": 7,
+    }
+    assert TaskState.model_validate_json(json.dumps(legacy)).total_tokens == 0
+    payload = {"state": legacy} if filename == "engine_checkpoint.json" else legacy
+    (task.store.task_dir / filename).write_text(json.dumps(payload), encoding="utf-8")
+    task._load()
+    assert task.state.total_tokens == 0
+    assert task.state.total_cost_usd == 1.25
+    assert task.state.total_invocations == 7
+    if filename == "state.json":
+        assert task.store.load_state().total_tokens == 0
+
+
+def test_task_state_rejects_negative_total_tokens():
+    with pytest.raises(ValidationError, match="total_tokens"):
+        TaskState(task_id="task4", stage=TaskStage.INIT, total_tokens=-1)
 
 
 @pytest.mark.parametrize("kind", ["cost", "invocations"])
@@ -968,3 +1276,96 @@ async def test_all_task_tests_include_files_created_during_development(repo: Pat
     unit = next(r for r in audits(repo) if r["summary"].startswith("unit_tests:"))
     assert "tests/test_dev_added.py" in unit["summary"]
     assert "tests/test_feature.py" in unit["summary"]
+
+
+async def test_qa_verify_excludes_existing_tests_modified_only_during_development(repo: Path):
+    existing = "tests/test_stage_existing.py"
+    write(existing, "def test_existing():\n    assert 3 + 3 == 6\n")(repo)
+    git(repo, "add", existing)
+    git(repo, "commit", "-m", "existing test baseline")
+
+    def dev(root):
+        write("app.py", GOOD_CODE)(root)
+        write(existing, "def test_existing():\n    assert 4 + 4 == 8\n")(root)
+        reference = root / "tests/test_reference.py"
+        reference.write_text(reference.read_text() + "\n# Touched during development\n")
+        write("tests/test_dev_added.py", OTHER_TEST)(root)
+        # Older checkpoints can retain historical test targets.
+        task._progress.test_files = [existing, "tests/test_reference.py", "tests/test_feature.py"]
+
+    replies = happy_replies()
+    replies[1].action = dev
+    cfg = config()
+    cfg.project.regression_test_cmd += f" {existing}"
+    task = engine(repo, FakeAdapter(replies), cfg)
+    assert (await task.run()).stage == TaskStage.APPROVED
+    records = audits(repo)
+    units = [r for r in records if r["summary"].startswith("unit_tests:")]
+    expected = ["tests/test_feature.py", "tests/test_dev_added.py"]
+    assert [unit["summary"] for unit in units] == ["unit_tests: " + task._test_command(expected)]
+    assert task._progress.test_files == expected
+    assert existing not in units[0]["summary"]
+    assert "tests/test_reference.py" not in units[0]["summary"]
+    regressions = [r for r in records if r["summary"].startswith("regression:")]
+    assert len(regressions) == 1
+    assert "tests/test_reference.py" in regressions[0]["summary"]
+    assert existing in regressions[0]["summary"]
+    assert regressions[0]["exit_code"] == 0
+
+
+async def test_qa_verify_deduplicates_archived_added_and_untracked_tests_in_order(tmp_path: Path):
+    task = engine(tmp_path, FakeAdapter([]))
+    task.state.stage = TaskStage.QA_VERIFY
+    task.state.base_commit = "baseline"
+    task._progress.scenario_files = {
+        "r1:1": ["tests/test_existing.py", "tests/test_feature.py", "notes.txt"],
+        "r2:1": ["tests/test_boundary.py", "tests/test_feature.py"],
+    }
+    task._progress.test_files = ["tests/test_reference.py"]
+    task.git = Mock(
+        _revision=Mock(return_value="baseline"),
+        _git=AsyncMock(return_value="tests/test_dev_added.py\0tests/test_feature.py\0app.py\0"),
+        _untracked_paths=AsyncMock(
+            return_value=["tests/test_dev_added.py", "tests/test_untracked.py", "notes.txt"]
+        ),
+    )
+    expected = [
+        "tests/test_existing.py",
+        "tests/test_feature.py",
+        "tests/test_boundary.py",
+        "tests/test_dev_added.py",
+        "tests/test_untracked.py",
+    ]
+    for path in expected:
+        write(path, GOOD_TEST)(tmp_path)
+    task._command = AsyncMock(
+        return_value=ProcessResult(exit_code=0, stdout="passed", stderr="", duration_sec=0.0)
+    )
+    await task._qa_verify()
+    assert task.state.stage == TaskStage.REGRESSION_GATE
+    assert task._progress.test_files == expected
+    task._command.assert_awaited_once_with(task._test_command(expected), "unit_tests")
+    task.git._git.assert_awaited_once_with(
+        "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z", "baseline", "--"
+    )
+    task.git._untracked_paths.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+async def test_qa_verify_pauses_for_missing_or_empty_targets(tmp_path: Path, missing: bool):
+    task = engine(tmp_path, FakeAdapter([]))
+    task.state.stage = TaskStage.QA_VERIFY
+    task.state.base_commit = "baseline"
+    task._progress.scenario_files = {"r1:1": ["tests/test_missing.py"]} if missing else {}
+    task._progress.test_files = ["tests/test_reference.py"]
+    task.git = Mock(
+        _revision=Mock(return_value="baseline"),
+        _git=AsyncMock(return_value=""),
+        _untracked_paths=AsyncMock(return_value=[]),
+    )
+    task._command = AsyncMock()
+    assert (await task._drive()).stage == TaskStage.PAUSED
+    assert task._progress.test_files == (["tests/test_missing.py"] if missing else [])
+    expected_reason = "Task test files are missing" if missing else "No task tests available"
+    assert expected_reason in task.state.pause_reason
+    task._command.assert_not_awaited()

@@ -59,6 +59,7 @@ class _Checkpoint(BaseModel):
     dispute_reason: str = ""
     failure_output: str = ""
     blocker: str = ""
+    dev_step_escalated: bool = False
     build_fix_rounds: int = 0
     fix_build_rounds: int = 0
     fix_tamper_attempts: int = 0
@@ -224,6 +225,8 @@ class TaskEngine:
                 duration_sec=time.monotonic() - started,
             )
         self.state.total_cost_usd += max(0.0, result.cost_usd or 0.0)
+        if result.tokens is not None:
+            self.state.total_tokens += max(0, result.tokens)
         self._save()
         log_path = self.store.write_invocation_log(
             self.state.total_invocations,
@@ -309,6 +312,34 @@ class TaskEngine:
     @staticmethod
     def _output(result: ProcessResult) -> str:
         return "\n".join((result.stdout + "\n" + result.stderr).splitlines()[-150:])
+
+    @staticmethod
+    def _is_env_or_runtime_blocker(text: str) -> bool:
+        normalized = text.casefold()
+        return any(
+            marker in normalized
+            for marker in (
+                "runtime provisioning service",
+                "refusing helper fallback",
+                "sandbox unavailable",
+                "sandbox is unavailable",
+                "sandbox is not available",
+                "sandbox initialization failed",
+                "failed to initialize sandbox",
+                "execution environment unavailable",
+                "execution environment is unavailable",
+                "本地执行环境受阻",
+                "本地运行服务不可用",
+                "执行环境不可用",
+                "沙箱不可用",
+            )
+        )
+
+    def _has_escalation(self, role: str) -> bool:
+        route = self.config.roles[role]
+        return ((route.escalate_engine or route.engine) != route.engine) or (
+            (route.escalate_model or route.model) != route.model
+        )
 
     async def _changes(self) -> list[str]:
         return await self.git.changed_files_since(self.state.last_safe_commit, [])
@@ -527,6 +558,7 @@ class TaskEngine:
     async def _develop(self) -> None:
         p = self._progress
         if self.state.current_step_index >= len(p.steps):
+            p.dev_step_escalated = False
             await self._transition(TaskStage.BUILD_GATE)
             return
         step = p.steps[self.state.current_step_index]
@@ -537,6 +569,7 @@ class TaskEngine:
                 self.spec_md, step, stat, files, self.state.deviation_notes
             ),
             AgentMode.WORKSPACE_WRITE,
+            round_num=2 if p.dev_step_escalated else 1,
         )
         await self._require_success(result)
         signal = extract_escape_signal(result.final_text)
@@ -544,10 +577,41 @@ class TaskEngine:
             await self._rollback()
             if signal.kind == "SPEC_CONFLICT":
                 await self._pause("SPEC_CONFLICT: " + signal.content)
+            if (
+                not p.dev_step_escalated
+                and self._is_env_or_runtime_blocker(signal.content)
+                and self._has_escalation("developer")
+            ):
+                route = self.config.roles["developer"]
+                next_engine = route.escalate_engine or route.engine
+                next_model = route.escalate_model or route.model
+                p.dev_step_escalated = True
+                self._save()
+                reason = " ".join(signal.content.split())[:160]
+                await self._audit(
+                    "orchestrator",
+                    next_engine,
+                    next_model,
+                    ProcessResult(exit_code=0, stdout="", stderr="", duration_sec=0.0),
+                    f"Environment/runtime failure: developer step {step.id} escalated "
+                    f"from {route.engine}/{route.model} to {next_engine}/{next_model}: {reason}",
+                )
+                await self._emit(
+                    "engine_escalated",
+                    role="developer",
+                    step_id=step.id,
+                    from_engine=route.engine,
+                    from_model=route.model,
+                    to_engine=next_engine,
+                    to_model=next_model,
+                    reason=signal.content,
+                )
+                return
             if self.state.replan_rounds >= self.config.execution.max_replan_rounds:
                 await self._pause("Incremental replan limit reached: " + signal.content)
             self.state.replan_rounds += 1
             p.blocker = signal.content
+            p.dev_step_escalated = False
             await self._transition(TaskStage.REPLAN)
             return
         try:
@@ -559,6 +623,7 @@ class TaskEngine:
             self.state.deviation_notes.append(note)
         await self._commit(f"wip(dev): r{self.state.current_round} step {step.id}")
         self.state.current_step_index += 1
+        p.dev_step_escalated = False
         self._save()
 
     async def _replan(self) -> None:
@@ -755,13 +820,27 @@ class TaskEngine:
 
     async def _qa_verify(self) -> None:
         p = self._progress
-        changed_tests = [
+        patterns = self.config.project.test_file_patterns
+        qa_tests = [
             path
-            for path in await self.git.changed_files_since(self.state.base_commit, [])
-            if is_test_file(path, self.config.project.test_file_patterns)
+            for paths in p.scenario_files.values()
+            for path in paths
+            if is_test_file(path, patterns)
         ]
-        p.test_files = list(dict.fromkeys(p.test_files + changed_tests))
-        files = p.test_files
+        added = await self.git._git(
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            "--no-renames",
+            "-z",
+            self.git._revision(self.state.base_commit),
+            "--",
+        )
+        added_paths = [path.replace("\\", "/") for path in added.split("\0") if path]
+        added_paths.extend(await self.git._untracked_paths())
+        added_tests = [path for path in added_paths if is_test_file(path, patterns)]
+        files = list(dict.fromkeys(qa_tests + added_tests))
+        p.test_files = files
         missing = [path for path in files if not (self.project_root / path).is_file()]
         if missing:
             await self._pause(f"Task test files are missing: {missing}")
@@ -893,6 +972,7 @@ class TaskEngine:
         self.state.final_review_rounds += 1
         self.state.current_round += 1
         self.state.current_step_index = self.state.dev_fix_rounds = 0
+        p.dev_step_escalated = False
         p.steps = steps
         self.store.write_round_artifact(
             self.state.current_round, "02_dev_prompts.md", result.final_text

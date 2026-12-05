@@ -14,7 +14,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
-from rich.table import Table
+from rich.table import Column, Table
 
 from anvil.adapters import AgentMode, get_adapter
 from anvil.config import init_default_project_config, load_merged_config
@@ -323,10 +323,11 @@ def resume(
 
 @app.command()
 def status(
+    ctx: typer.Context,
     task_id: Annotated[str | None, typer.Argument()] = None,
     project: ProjectOption = Path("."),
 ) -> None:
-    """展示项目工单的阶段、轮次/步数、调用、费用与挂起原因。"""
+    """展示项目工单的阶段、轮次/步数、调用、Token、费用与挂起原因。"""
     with _cli_errors():
         root = project.resolve()
         if task_id is not None:
@@ -342,7 +343,22 @@ def status(
                 if tasks.is_dir()
                 else []
             )
-        table = Table("Task", "Stage", "Round / Step", "Calls", "Cost (USD)", "Pause reason")
+        output_console = (
+            Console(markup=False, highlight=False, width=ctx.terminal_width)
+            if ctx.terminal_width is not None
+            else console
+        )
+        # Keep identifiers and counters intact in an 80-column terminal.
+        table = Table(
+            Column("Task", no_wrap=True),
+            Column("Stage", no_wrap=True),
+            Column("Round / Step", no_wrap=True),
+            Column("Calls", no_wrap=True),
+            Column("Tokens", no_wrap=True),
+            Column("Cost (USD)", no_wrap=True),
+            "Pause reason",
+            pad_edge=False,
+        )
         for store in stores:
             state = _load_state(store)
             table.add_row(
@@ -350,12 +366,13 @@ def status(
                 state.stage.value,
                 f"{state.current_round} / {state.current_step_index}",
                 str(state.total_invocations),
+                f"{state.total_tokens:,}",
                 f"${state.total_cost_usd:.4f}",
                 state.pause_reason or "—",
             )
-        console.print(table)
+        output_console.print(table)
         if not stores:
-            console.print("当前项目暂无工单。")
+            output_console.print("当前项目暂无工单。")
 
 
 async def _abort_task(project: Path, task_id: str) -> None:

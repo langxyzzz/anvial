@@ -189,6 +189,32 @@ def test_status_empty_all_and_single_task(project: Path):
     assert not (project / ".pipeline" / "tasks" / "missing").exists()
 
 
+@pytest.mark.parametrize("use_checkpoint", [False, True])
+def test_status_displays_tokens_with_thousands_separator(project: Path, use_checkpoint: bool):
+    store = task(project, total_tokens=1_405_230)
+    if use_checkpoint:
+        checkpoint(store)
+        store.save_state(store.load_state().model_copy(update={"total_tokens": 7}))
+    result = succeeded(invoke("status", "task5"))
+    assert "Tokens" in result.output
+    assert "1,405,230" in result.output
+
+
+@pytest.mark.parametrize("use_checkpoint", [False, True])
+def test_status_legacy_state_defaults_tokens_to_zero(project: Path, use_checkpoint: bool):
+    store = task(project, current_round=2, current_step_index=3, total_invocations=7)
+    legacy = json.loads(store.state_path.read_text(encoding="utf-8"))
+    del legacy["total_tokens"]
+    store.state_path.write_text(json.dumps(legacy), encoding="utf-8")
+    if use_checkpoint:
+        path = store.task_dir / "engine_checkpoint.json"
+        path.write_text(json.dumps({"state": legacy}), encoding="utf-8")
+    result = succeeded(invoke("status", "task5"))
+    assert "Tokens" in result.output
+    row = next(line for line in result.output.splitlines() if "task5" in line)
+    assert "│ 0 " in row
+
+
 def test_status_uses_authoritative_checkpoint(project: Path):
     store = approved_task(project)
     checkpoint(store)
