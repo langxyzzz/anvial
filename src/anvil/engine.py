@@ -263,8 +263,16 @@ class TaskEngine:
         return result
 
     async def _require_success(self, result: AdapterResult) -> None:
-        if not result.success or result.exit_code != 0 or result.timed_out:
-            await self._pause(f"Agent failed: {result.raw_stderr or result.final_text}")
+        if result.timed_out:
+            kind = result.timeout_kind or "unknown"
+            detail = result.raw_stderr or result.final_text
+            msg = f"Agent timed out ({kind}={result.duration_sec:.1f}s)"
+            if detail:
+                msg += f": {detail}"
+            await self._pause(msg)
+        if not result.success or result.exit_code != 0:
+            detail = result.raw_stderr or result.final_text or f"exit_code={result.exit_code}"
+            await self._pause(f"Agent failed: {detail}")
 
     async def _command(self, command: str, label: str) -> ProcessResult:
         # Commands are trusted project configuration; a native shell preserves
