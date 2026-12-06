@@ -32,7 +32,8 @@ def build_analyst_slice_prompt(spec_md: str, parse_error: str | None = None) -> 
     return (
         f"# analyst：功能纵切\n{_READ_ONLY}\n"
         "检索现有代码后按粗粒度功能纵切，优先 1~3 步；简单需求可用一步。"
-        "严禁按 DTO/Enum/Service 等文件类型机械横切。每步包含完整可编译的功能链路。"
+        "严禁按 DTO/Enum/Service 等文件类型机械横切。每步包含完整可编译的功能链路，"
+        "并在【涉及文件】中给出精确的类名与方法名锚点（不要写易漂移的绝对行号）。"
         "开发切片严禁安排编写或修改单元测试（全部单测由下游 QA 阶段统一编写），"
         "且严禁在切片验收条件中要求运行 pytest 或异步测试（仅以语法/编译通过为验收条件）。\n"
         f"{_STEPS}\n"
@@ -87,7 +88,8 @@ def build_build_fix_prompt(spec_md: str, build_error_tail: str) -> str:
 def build_qa_plan_prompt(spec_md: str, diff_stat: str, changed_files: list[str]) -> str:
     return (
         f"# qa_planner：测试场景规划\n{_READ_ONLY}\n"
-        "优先合并为 1~2 个高密度 Mock 隔离单测场景（仅跨多模块复杂需求才拆至 3 个），覆盖真实业务行为和边界；"
+        "按变更规模规划 Mock 隔离单测场景：改动 <=2 个源码文件时合并为 1 个高密度场景，"
+        "跨 3+ 模块的中大型变更拆为 2 个场景（避免单次编写超时），覆盖真实业务行为和边界；"
         "每个场景写明测试文件、输入、预期和断言。不要执行测试或修改文件。\n"
         f"{_STEPS}\n## 过滤后变更摘要\n{diff_stat}\n"
         f"## 变更文件\n{_files(changed_files)}\n" + _spec(spec_md)
