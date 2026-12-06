@@ -79,29 +79,36 @@ def _runtime_overrides(data: dict, source: str) -> dict:
     }
 
 
+def load_global_config(global_config_path: Path | None = None) -> GlobalConfig:
+    """Load and validate global settings, inheriting all built-in defaults."""
+    global_path = (
+        Path(global_config_path)
+        if global_config_path is not None
+        else Path.home() / ".anvil" / "global_config.yaml"
+    )
+    global_data = deep_merge(GlobalConfig().model_dump(), _read_yaml(global_path, optional=True))
+    try:
+        return GlobalConfig.model_validate(global_data)
+    except ValidationError as exc:
+        raise ConfigError(f"Invalid configuration in {global_path}: {exc}") from exc
+
+
 def load_merged_config(
     project_root: Path,
     global_config_path: Path | None = None,
     cli_overrides: dict | None = None,
+    global_config: GlobalConfig | None = None,
 ) -> MergedConfig:
     """Validate configuration with precedence defaults < global < project < CLI.
 
     A missing global file uses built-in defaults. A missing project file is an
     error because build commands and test boundaries must be explicitly chosen.
     Partial role overrides inherit unspecified fields from the global role.
+    An injected global configuration bypasses global file loading.
     """
-    global_path = (
-        Path(global_config_path)
-        if global_config_path is not None
-        else Path.home() / ".anvil" / "global_config.yaml"
-    )
+    if global_config is None:
+        global_config = load_global_config(global_config_path)
     project_path = Path(project_root) / ".pipeline" / "project_config.yaml"
-    global_data = deep_merge(GlobalConfig().model_dump(), _read_yaml(global_path, optional=True))
-    try:
-        global_config = GlobalConfig.model_validate(global_data)
-    except ValidationError as exc:
-        raise ConfigError(f"Invalid configuration in {global_path}: {exc}") from exc
-
     project_overrides = _runtime_overrides(_read_yaml(project_path), str(project_path))
     cli_data = _runtime_overrides(cli_overrides if cli_overrides is not None else {}, "CLI")
     merged = {

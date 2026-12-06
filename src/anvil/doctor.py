@@ -249,10 +249,12 @@ async def run_doctor(check_live_cli: bool = False) -> list[DoctorCheckItem]:
     Git and process-tree termination are core requirements. Live CLI failures
     are errors because they indicate an installed agent cannot be used.
     """
-    git, codex, agy = await asyncio.gather(
+    git, codex, agy, claude, aider = await asyncio.gather(
         _check_version("git"),
         _check_version("codex", optional=True),
         _check_version("agy", optional=True),
+        _check_version("claude", optional=True),
+        _check_version("aider", optional=True),
     )
     checks = [
         git,
@@ -264,10 +266,12 @@ async def run_doctor(check_live_cli: bool = False) -> list[DoctorCheckItem]:
         _check_utf8(),
         codex,
         agy,
+        claude,
+        aider,
         await _check_process_tree(),
     ]
     if check_live_cli:
-        for engine in ("codex", "agy"):
+        for engine in ("codex", "agy", "claude"):
             adapter = get_adapter(engine)
             if adapter.is_available()[0]:
                 checks.append(await _check_live_cli(adapter))

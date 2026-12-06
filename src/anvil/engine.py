@@ -11,6 +11,7 @@ import shlex
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from anvil import prompts
 from anvil.adapters import AdapterResult, AgentMode, BaseCliAdapter, get_adapter
 from anvil.events import AnvilEvent, EventBus
+from anvil.execution import ExecutionManager
 from anvil.git_ops import GitOps
 from anvil.guards import check_tamper, check_vacuous_tests, format_test_targets, is_test_file
 from anvil.models import (
@@ -100,6 +102,8 @@ class TaskEngine:
         event_bus: EventBus | None = None,
         adapter_factory: Callable[[str], BaseCliAdapter] | None = None,
         approval_callback: Callable[[Path], Awaitable[bool]] | None = None,
+        execution_manager: ExecutionManager | None = None,
+        project_id: str | None = None,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.task_id = task_id
@@ -113,6 +117,8 @@ class TaskEngine:
         self.checkpoint_path = self.store.task_dir / "engine_checkpoint.json"
         self._progress = _Checkpoint(state=TaskState(task_id=task_id, stage=TaskStage.INIT))
         self._resuming = False
+        self.execution_manager = execution_manager
+        self.project_id = project_id or str(self.project_root)
 
     @property
     def state(self) -> TaskState:
@@ -202,19 +208,27 @@ class TaskEngine:
         self._save()
         started = time.monotonic()
         try:
-            result = await self.adapter_factory(engine).run(
-                prompt=prompt,
-                cwd=self.project_root,
-                mode=mode,
-                model=model,
-                first_token_timeout_sec=limits.first_token_timeout_sec,
-                total_timeout_sec=limits.task_timeout_sec,
-                extra_args=(
-                    route.escalate_extra_args
-                    if round_num >= 2 and route.escalate_extra_args is not None
-                    else route.extra_args
-                ),
+            # Only the adapter holds worker capacity; Git, audit and gates follow
+            # after the context exits, including when the adapter raises.
+            slot = (
+                self.execution_manager.worker_slot(self.project_id)
+                if self.execution_manager is not None
+                else nullcontext()
             )
+            async with slot:
+                result = await self.adapter_factory(engine).run(
+                    prompt=prompt,
+                    cwd=self.project_root,
+                    mode=mode,
+                    model=model,
+                    first_token_timeout_sec=limits.first_token_timeout_sec,
+                    total_timeout_sec=limits.task_timeout_sec,
+                    extra_args=(
+                        route.escalate_extra_args
+                        if round_num >= 2 and route.escalate_extra_args is not None
+                        else route.extra_args
+                    ),
+                )
         except Exception as exc:  # noqa: BLE001 - external adapter boundary; audit failed calls
             result = AdapterResult(
                 success=False,
@@ -302,12 +316,20 @@ class TaskEngine:
         else:
             cmd = ["/bin/sh", "-c", command]
         try:
-            result = await run_subprocess_streaming(
-                cmd,
-                self.project_root,
-                first_token_timeout_sec=self.config.execution.task_timeout_sec,
-                total_timeout_sec=self.config.execution.task_timeout_sec,
+            # Every gate shares build capacity. The manager rejects entry from a
+            # task that still holds worker capacity before waiting for a build.
+            slot = (
+                self.execution_manager.build_slot()
+                if self.execution_manager is not None
+                else nullcontext()
             )
+            async with slot:
+                result = await run_subprocess_streaming(
+                    cmd,
+                    self.project_root,
+                    first_token_timeout_sec=self.config.execution.task_timeout_sec,
+                    total_timeout_sec=self.config.execution.task_timeout_sec,
+                )
         finally:
             if script:
                 script.unlink(missing_ok=True)

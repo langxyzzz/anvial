@@ -17,7 +17,7 @@ from rich.console import Console
 from rich.table import Column, Table
 
 from anvil.adapters import AgentMode, get_adapter
-from anvil.config import init_default_project_config, load_merged_config
+from anvil.config import init_default_project_config, load_global_config, load_merged_config
 from anvil.doctor import run_doctor
 from anvil.engine import TaskEngine
 from anvil.events import AnvilEvent, EventBus
@@ -26,6 +26,7 @@ from anvil.models import TaskStage, TaskState
 from anvil.protocol import extract_spec_block, parse_steps
 from anvil.queue import TaskQueue
 from anvil.registry import ProjectRegistry
+from anvil.scheduler import ProjectScheduler
 from anvil.storage import (
     ProjectLock,
     ProjectLockError,
@@ -716,6 +717,106 @@ def queue_run(
     with _cli_errors():
         project_root = ProjectRegistry().resolve_project(project)
         asyncio.run(_run_queue(project_root, auto_approve=auto_approve))
+
+
+@app.command("run-all")
+def run_all(auto_approve: Annotated[bool, typer.Option("--auto-approve")] = False) -> None:
+    """并发执行所有已注册项目的待办队列，并汇总执行结果。"""
+    with _cli_errors():
+        registry = ProjectRegistry()
+        project_ids = []
+        for entry in registry.list_all():
+            project_root = Path(entry.path)
+            if not project_root.is_dir():
+                console.print(
+                    f"警告: 项目 {entry.project_id} 的目录不存在，已跳过: {project_root}",
+                    style="yellow",
+                )
+                continue
+            if any(item.status == "PENDING" for item in TaskQueue(project_root).list_items()):
+                project_ids.append(entry.project_id)
+        if not project_ids:
+            console.print("所有已注册项目中均无待执行的 PENDING 工单。")
+            return
+
+        global_config = load_global_config(registry.anvil_home / "global_config.yaml")
+        bus = EventBus()
+        bus.subscribe(_log_event)
+
+        async def run_projects() -> dict[str, dict]:
+            scheduler = ProjectScheduler(registry, global_config, event_bus=bus)
+            approval_lock = asyncio.Lock()
+            approval_tasks: set[asyncio.Task] = set()
+
+            async def confirm_approval(event: AnvilEvent) -> None:
+                project_id = event.payload["project_id"]
+                async with approval_lock:
+                    runtime = scheduler.snapshot().get(project_id)
+                    if (
+                        runtime is None
+                        or runtime["task_id"] != event.task_id
+                        or not runtime["waiting_approval"]
+                    ):
+                        return  # The project may have stopped while awaiting the prompt lock.
+                    console.print(
+                        f"请在 IDE 中检查或微调开发提示词 ({project_id}/{event.task_id}): "
+                        f"{event.payload['plan_path']}"
+                    )
+                    try:
+                        approved = await asyncio.to_thread(
+                            typer.confirm,
+                            f"{project_id}/{event.task_id}: 输入 y 放行，n 挂起",
+                            default=False,
+                        )
+                    except (EOFError, typer.Abort, KeyboardInterrupt):
+                        approved = False
+                    try:
+                        scheduler.approve_task(project_id, event.task_id, approved=approved)
+                    except ValueError:
+                        pass  # A cancellation or an external approval already cleared the wait.
+
+            def on_approval_requested(event: AnvilEvent) -> None:
+                if event.event_type == "approval_requested" and not auto_approve:
+                    # EventBus awaits async subscribers; only enqueue prompt work here.
+                    task = asyncio.create_task(confirm_approval(event))
+                    approval_tasks.add(task)
+                    task.add_done_callback(approval_tasks.discard)
+
+            bus.subscribe(on_approval_requested)
+            try:
+                tasks = [
+                    scheduler.start_project(project_id, auto_approve=auto_approve)
+                    for project_id in project_ids
+                ]
+                await asyncio.gather(*tasks)
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                console.print("已停止多项目调度；运行中的工单已尽量挂起。", style="yellow")
+                await scheduler.stop_all()
+            finally:
+                await scheduler.stop_all()
+                bus.unsubscribe(on_approval_requested)
+                prompts = list(approval_tasks)
+                for task in prompts:
+                    task.cancel()
+                await asyncio.gather(*prompts, return_exceptions=True)
+            return scheduler.results
+
+        try:
+            results = asyncio.run(run_projects())
+        finally:
+            bus.unsubscribe(_log_event)
+        table = Table("Project ID", "Done", "Paused", "Failed", "Detail")
+        for project_id, result in results.items():
+            table.add_row(
+                project_id,
+                str(len(result["done"])),
+                str(len(result["paused"])),
+                str(len(result["failed"])),
+                "; ".join(result["errors"] + result["details"]) or "—",
+            )
+        console.print(table)
+        if any(result["failed"] or result["errors"] for result in results.values()):
+            raise typer.Exit(1)
 
 
 if __name__ == "__main__":
