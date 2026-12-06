@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from enum import Enum
@@ -12,12 +13,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
+import httpx
 import typer
+import uvicorn
 from rich.console import Console
 from rich.table import Column, Table
 
 from anvil.adapters import AgentMode, get_adapter
 from anvil.config import init_default_project_config, load_global_config, load_merged_config
+from anvil.daemon import create_daemon_app
 from anvil.doctor import run_doctor
 from anvil.engine import TaskEngine
 from anvil.events import AnvilEvent, EventBus
@@ -60,6 +64,118 @@ def _cli_errors():
     except (OSError, ValueError, ProjectLockError) as exc:
         console.print(f"错误: {exc}", style="red")
         raise typer.Exit(1) from exc
+
+
+def _build_daemon_base_url(host: str, port: int) -> str:
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}"
+
+
+def _iter_sse_events(lines: Iterable[str]) -> Iterator[tuple[str | None, str]]:
+    event_name: str | None = None
+    data_lines: list[str] = []
+    for line in lines:
+        line = line.rstrip("\r\n")
+        if not line:
+            if data_lines:
+                yield event_name, "\n".join(data_lines)
+            event_name = None
+            data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        field, _, value = line.partition(":")
+        if value.startswith(" "):
+            value = value[1:]
+        if field == "event":
+            event_name = value
+        elif field == "data":
+            data_lines.append(value)
+    if data_lines:
+        yield event_name, "\n".join(data_lines)
+
+
+def _format_watch_event(event_name: str | None, data: str) -> tuple[str, str | None]:
+    try:
+        event = json.loads(data)
+    except json.JSONDecodeError:
+        event = None
+
+    event_type = event_name or "message"
+    parts: list[str] = []
+    if isinstance(event, dict):
+        event_type = str(event.get("event_type") or event_type)
+        if event.get("timestamp") is not None:
+            parts.append(str(event["timestamp"]))
+        payload = event.get("payload", {})
+        if isinstance(payload, dict) and payload.get("project_id") is not None:
+            parts.append(f"project={payload['project_id']}")
+        if event.get("task_id") is not None:
+            parts.append(f"task={event['task_id']}")
+        parts.append(event_type)
+        summary = json.dumps(payload, ensure_ascii=False)
+        parts.append(summary if len(summary) <= 1000 else summary[:1000] + "…")
+    else:
+        parts.extend((event_type, data))
+
+    normalized_type = event_type.lower()
+    style = None
+    if normalized_type in {"approval_requested", "paused"} or normalized_type.endswith("_paused"):
+        style = "yellow"
+    elif normalized_type == "stage_changed":
+        style = "cyan"
+    elif any(marker in normalized_type for marker in ("error", "fail", "abort")):
+        style = "red"
+    return " | ".join(parts), style
+
+
+@app.command("daemon")
+def daemon(
+    host: Annotated[str, typer.Option("--host", help="监听地址")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 8765,
+) -> None:
+    """启动本地 HTTP 控制面与 SSE 事件流服务。"""
+    with _cli_errors():
+        base_url = _build_daemon_base_url(host, port)
+        console.print(f"监听地址: {base_url}")
+        console.print(f"健康检查: {base_url}/api/health")
+        console.print(f"SSE 事件流: {base_url}/api/events")
+        uvicorn.run(create_daemon_app(), host=host, port=port)
+
+
+@app.command("watch")
+def watch(
+    url: Annotated[str, typer.Option("--url")] = "http://127.0.0.1:8765",
+    project_id: Annotated[str | None, typer.Option("--project-id")] = None,
+    task_id: Annotated[str | None, typer.Option("--task-id")] = None,
+) -> None:
+    """实时盯盘守护进程事件，支持按项目或工单过滤。"""
+    with _cli_errors():
+        endpoint = url.rstrip("/")
+        if not endpoint.endswith("/api/events"):
+            endpoint += "/api/events"
+        params = {}
+        if project_id is not None:
+            params["project_id"] = project_id
+        if task_id is not None:
+            params["task_id"] = task_id
+        try:
+            timeout = httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
+            with httpx.Client(timeout=timeout) as client:
+                with client.stream(
+                    "GET", endpoint, params=params, headers={"Accept": "text/event-stream"}
+                ) as response:
+                    response.raise_for_status()
+                    for event_name, data in _iter_sse_events(response.iter_lines()):
+                        line, style = _format_watch_event(event_name, data)
+                        console.print(line, style=style)
+        except KeyboardInterrupt:
+            console.print("\n已停止盯盘。")
+            return
+        except (httpx.HTTPError, OSError) as exc:
+            console.print(f"连接守护进程失败 ({endpoint}): {exc}", style="red")
+            raise typer.Exit(1) from exc
 
 
 def _task_path(project: Path, task_id: str) -> Path:
