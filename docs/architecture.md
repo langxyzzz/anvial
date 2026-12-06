@@ -230,7 +230,7 @@ project:
 
 1. **防死锁的三层并发锁**：
    * **项目文件锁（`.pipeline/.lock`）**：OS 级排他锁，防止同一项目被多个编排器实例同时操作。
-   * **主工作区锁（`project.main_dir_lock`）与槽位锁（`slot_lock`）**：Worktree 槽位使用独立临时分支 `anvil/<task_id>/slot_N`（避免 Git 禁止同一分支多 Worktree 检出）；合并时 `git merge --no-ff <slot_branch>`，冲突则 `git merge --abort` 并降级主工作区串行重跑。
+   * **主工作区锁（`project.main_dir_lock`）与槽位锁（`slot_lock`）**：Worktree 槽位使用独立临时分支 `anvil-slots/<task_id>/slot_N`（避免 Git 禁止同一分支多 Worktree 检出）；合并时 `git merge --no-ff <slot_branch>`，冲突则 `git merge --abort` 并降级主工作区串行重跑。
    * **资源释放顺序铁律**：执行门禁（编译/回归测试）前，必须**先释放 Worker 并发配额，再申请 `global_build_semaphore`**，彻底消除跨信号量死锁。
 2. **Worktree 依赖复用与本地配置注入规范**：
    * **依赖目录复用（`worktree_shared_dirs`）**：Unix 使用 `symlink`，Windows 统一使用 **Directory Junction (`mklink /J`)**（无需管理员权限或开发者模式）；销毁 Worktree 前必须先调用 `os.unlink` / `rmdir` 解除挂载点，**严禁直接递归删除（`shutil.rmtree`）**，防止误删主仓库依赖。

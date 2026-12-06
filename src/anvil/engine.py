@@ -1074,8 +1074,12 @@ class TaskEngine:
             p.qa_index += 1
             self._save()
 
-    def _select_scenario(self, output: str, default: str | None = None) -> str:
+    def _select_scenario(
+        self, output: str, default: str | None = None, *, prefer_undisputed: bool = False
+    ) -> str:
         # Prefer a scenario whose file is named by the deterministic runner.
+        # When multiple scenarios appear (e.g. a sibling test cited as a reference),
+        # prefer undisputed scenarios (for DISPUTE_TEST) and earliest mention.
         p = self._progress
         normalized = output.replace("\\", "/")
         failure_lines = "\n".join(
@@ -1084,9 +1088,22 @@ class TaskEngine:
             if re.search(r"FAIL|ERROR|FAILED", line, re.IGNORECASE)
         )
         for text in (failure_lines, normalized):
+            if not text:
+                continue
+            matches: list[tuple[int, int, str]] = []
             for key, paths in p.scenario_files.items():
-                if any(path in text or Path(path).stem in text for path in paths):
-                    return key
+                positions = [
+                    pos
+                    for path in paths
+                    for needle in (path, Path(path).stem)
+                    if (pos := text.find(needle)) != -1
+                ]
+                if positions:
+                    disputed_rank = 1 if (prefer_undisputed and key in p.disputed_keys) else 0
+                    matches.append((disputed_rank, min(positions), key))
+            if matches:
+                matches.sort(key=lambda item: (item[0], item[1]))
+                return matches[0][2]
         return default or p.round_scenarios[0]
 
     def _test_command(self, files: list[str]) -> str:
@@ -1167,7 +1184,9 @@ class TaskEngine:
         signal = extract_escape_signal(result.final_text)
         if signal and signal.kind == "DISPUTE_TEST":
             await self._rollback()  # arbitration always starts from a clean safe commit
-            p.active_scenario = self._select_scenario(signal.content, p.active_scenario)
+            p.active_scenario = self._select_scenario(
+                signal.content, p.active_scenario, prefer_undisputed=True
+            )
             allow_dispute = p.fix_mode == "unit" and p.active_scenario not in p.disputed_keys
             if allow_dispute:
                 p.dispute_reason = signal.content

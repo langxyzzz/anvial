@@ -597,3 +597,28 @@ async def test_qa_verify_pauses_without_running_missing_or_empty_targets(
     assert expected_reason in task.state.pause_reason
     assert task._progress.test_files == expected
     task._command.assert_not_awaited()
+
+
+def test_select_scenario_prefers_undisputed_and_earliest_match(
+    tmp_path: Path, cfg: MergedConfig
+) -> None:
+    task = TaskEngine(tmp_path, "task-select-scenario", cfg)
+    task._progress.round_scenarios = ["r1:1", "r1:2"]
+    task._progress.scenario_files = {
+        "r1:1": ["tests/test_worktree_and_git_ops.py"],
+        "r1:2": ["tests/test_engine_parallel_worktree.py"],
+    }
+    task._progress.disputed_keys = ["r1:1"]
+
+    dispute_text = (
+        "测试路径：tests/test_engine_parallel_worktree.py\n"
+        "兄弟测试文件 tests/test_worktree_and_git_ops.py 已修复相同断言。"
+    )
+    assert task._select_scenario(dispute_text) == "r1:2"
+    assert task._select_scenario(dispute_text, prefer_undisputed=True) == "r1:2"
+
+    # Even if the already-disputed sibling is mentioned first, prefer_undisputed picks r1:2.
+    reversed_text = (
+        "参考 tests/test_worktree_and_git_ops.py，本次争议的是 tests/test_engine_parallel_worktree.py"
+    )
+    assert task._select_scenario(reversed_text, prefer_undisputed=True) == "r1:2"
