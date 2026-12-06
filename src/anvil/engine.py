@@ -1,10 +1,12 @@
-"""Durable, serial task orchestration with deterministic build/test gates.
+"""Durable task orchestration with isolated development and deterministic gates.
 
 The atomic checkpoint holds TaskState and its execution cursor together; the
 public state.json is a compatible TaskStore mirror. A crash between a Git commit
 and a checkpoint safely discards/replays only the unfinished operation.
 """
 
+import asyncio
+import logging
 import os
 import re
 import shlex
@@ -12,6 +14,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,6 +28,7 @@ from anvil.git_ops import GitOps
 from anvil.guards import check_tamper, check_vacuous_tests, format_test_targets, is_test_file
 from anvil.models import (
     AuditRecord,
+    EscapeSignal,
     MergedConfig,
     StepSpec,
     TaskStage,
@@ -40,6 +44,9 @@ from anvil.protocol import (
     strip_fenced_code_blocks,
 )
 from anvil.storage import ProjectLock, TaskStore, atomic_write_text, sha256_text
+from anvil.worktree import WorktreeManager, WorktreeSlot
+
+logger = logging.getLogger(__name__)
 
 
 class _Checkpoint(BaseModel):
@@ -78,6 +85,33 @@ class _Paused(Exception):
     """Internal control flow: a persisted pause is a normal run outcome."""
 
 
+class _DeferredPause(Exception):
+    """Return an invocation guard failure to the parallel batch coordinator."""
+
+    def __init__(self, reason: str, result: AdapterResult | None = None) -> None:
+        super().__init__(reason)
+        self.result = result
+
+
+@dataclass
+class _ParallelSlotResult:
+    result: AdapterResult | None = None
+    signal: EscapeSignal | None = None
+    deviation_note: str | None = None
+    pause_reason: str | None = None
+
+    @property
+    def healthy(self) -> bool:
+        return (
+            self.result is not None
+            and self.result.success
+            and self.result.exit_code == 0
+            and not self.result.timed_out
+            and self.signal is None
+            and self.pause_reason is None
+        )
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -113,6 +147,7 @@ class TaskEngine:
         self.approval_callback = approval_callback
         self.store = TaskStore(self.project_root, task_id)
         self.git = GitOps(self.project_root)
+        self.worktrees = WorktreeManager(self.project_root, self.git)
         self.lock = ProjectLock(self.project_root)
         self.checkpoint_path = self.store.task_dir / "engine_checkpoint.json"
         self._progress = _Checkpoint(state=TaskState(task_id=task_id, stage=TaskStage.INIT))
@@ -189,22 +224,47 @@ class TaskEngine:
         await self._emit("audit", **record.model_dump(exclude={"timestamp", "task_id"}))
 
     async def _invoke_role(
-        self, role: str, prompt: str, mode: AgentMode, round_num: int = 1
+        self,
+        role: str,
+        prompt: str,
+        mode: AgentMode,
+        round_num: int = 1,
+        *,
+        cwd: Path | None = None,
+        expected_branch: str | None = None,
+        worker_semaphore: asyncio.Semaphore | None = None,
+        defer_pause: bool = False,
     ) -> AdapterResult:
+        async def pause(reason: str, result: AdapterResult | None = None) -> None:
+            if defer_pause:
+                raise _DeferredPause(reason, result)
+            await self._pause(reason)
+
+        target_cwd = cwd or self.project_root
+        target_git = self.git if cwd is None else GitOps(target_cwd)
+        target_branch = expected_branch or self.state.task_branch
         limits = self.config.execution
         if self.state.total_cost_usd >= limits.max_cost_usd_per_task:
-            await self._pause("Task cost budget reached")
+            await pause("Task cost budget reached")
         if self.state.total_invocations >= limits.max_invocations_per_task:
-            await self._pause("Task invocation budget reached")
+            await pause("Task invocation budget reached")
         route = self.config.roles[role]
         engine = (route.escalate_engine if round_num >= 2 else None) or route.engine
         model = (route.escalate_model if round_num >= 2 else None) or route.model
-        if await self.git.current_branch() != self.state.task_branch:
-            await self._pause("Agent invocation requires the task branch")
-        before_head = await self.git.head_commit()
+        if await target_git.current_branch() != target_branch:
+            await pause("Agent invocation requires the task branch")
+        before_head = await target_git.head_commit()
+        # Branch probes yield; recheck before reserving parallel invocations so
+        # several workers cannot all consume the final remaining call.
+        if defer_pause:
+            if self.state.total_cost_usd >= limits.max_cost_usd_per_task:
+                await pause("Task cost budget reached")
+            if self.state.total_invocations >= limits.max_invocations_per_task:
+                await pause("Task invocation budget reached")
         # Reserve a call durably before dispatch, so a killed process cannot evade
         # the invocation fuse. Completed usage is recorded before downstream work.
         self.state.total_invocations += 1
+        invocation_index = self.state.total_invocations
         self._save()
         started = time.monotonic()
         try:
@@ -213,12 +273,14 @@ class TaskEngine:
             slot = (
                 self.execution_manager.worker_slot(self.project_id)
                 if self.execution_manager is not None
-                else nullcontext()
+                else (worker_semaphore if worker_semaphore is not None else nullcontext())
             )
             async with slot:
+                if defer_pause and self.state.total_cost_usd >= limits.max_cost_usd_per_task:
+                    await pause("Task cost budget reached")
                 result = await self.adapter_factory(engine).run(
                     prompt=prompt,
-                    cwd=self.project_root,
+                    cwd=target_cwd,
                     mode=mode,
                     model=model,
                     first_token_timeout_sec=limits.first_token_timeout_sec,
@@ -229,6 +291,8 @@ class TaskEngine:
                         else route.extra_args
                     ),
                 )
+        except _DeferredPause:
+            raise
         except Exception as exc:  # noqa: BLE001 - external adapter boundary; audit failed calls
             result = AdapterResult(
                 success=False,
@@ -243,7 +307,7 @@ class TaskEngine:
             self.state.total_tokens += max(0, result.tokens)
         self._save()
         log_path = self.store.write_invocation_log(
-            self.state.total_invocations,
+            invocation_index,
             self.state.stage.value,
             role,
             engine,
@@ -262,18 +326,21 @@ class TaskEngine:
                 summary += f" timeout_kind={result.timeout_kind or 'unknown'}"
         summary += f" | log={log_path.relative_to(self.project_root).as_posix()}"
         await self._audit(role, engine, model, result, summary)
-        if await self.git.current_branch() != self.state.task_branch:
+        if await target_git.current_branch() != target_branch:
             # Never reset another branch, even if an agent checked it out.
-            await self._pause(f"{role} switched away from the task branch")
-        if await self.git.head_commit() != before_head:
-            await self.git.reset_hard_and_clean(before_head)
-            await self._pause(f"{role} changed Git history; agent commits are forbidden")
+            await pause(f"{role} switched away from the task branch", result)
+        if await target_git.head_commit() != before_head:
+            if not defer_pause:
+                await target_git.reset_hard_and_clean(before_head)
+            await pause(f"{role} changed Git history; agent commits are forbidden", result)
         if mode == AgentMode.READ_ONLY:
-            changed = [path for _, path in await self.git.status_porcelain()]
+            changed = [path for _, path in await target_git.status_porcelain()]
             if changed:
-                await self.git.restore_paths(changed)
+                await target_git.restore_paths(changed)
                 await self._emit("guard_failed", role=role, paths=changed)
-                await self._pause(f"Read-only role {role} modified files: {changed}")
+                await pause(f"Read-only role {role} modified files: {changed}", result)
+        if defer_pause and self.state.total_cost_usd > limits.max_cost_usd_per_task:
+            await pause("Task cost budget reached", result)
         return result
 
     async def _require_success(self, result: AdapterResult) -> None:
@@ -409,6 +476,7 @@ class TaskEngine:
                 return self.state
             if self.state.stage == TaskStage.INIT:
                 raise ValueError("Task has not started; use run()")
+            await self.worktrees.cleanup_task(self.task_id)
             self._resuming = True
             human_changed = False
             manual_tests: list[str] = []
@@ -591,7 +659,22 @@ class TaskEngine:
             p.dev_step_escalated = False
             await self._transition(TaskStage.BUILD_GATE)
             return
-        step = p.steps[self.state.current_step_index]
+        batch = self._collect_parallel_batch()
+        if len(batch) >= 2:
+            await self._develop_parallel_batch(batch)
+        else:
+            await self._develop_serial_step(p.steps[self.state.current_step_index])
+
+    def _collect_parallel_batch(self) -> list[StepSpec]:
+        batch = []
+        for step in self._progress.steps[self.state.current_step_index :]:
+            if not step.parallel:
+                break
+            batch.append(step)
+        return batch
+
+    async def _develop_serial_step(self, step: StepSpec) -> None:
+        p = self._progress
         stat, files = await self._summary()
         result = await self._invoke_role(
             "developer",
@@ -605,44 +688,7 @@ class TaskEngine:
         signal = extract_escape_signal(result.final_text)
         if signal and signal.kind in {"SPEC_CONFLICT", "REPLAN_NEEDED"}:
             await self._rollback()
-            if signal.kind == "SPEC_CONFLICT":
-                await self._pause("SPEC_CONFLICT: " + signal.content)
-            if (
-                not p.dev_step_escalated
-                and self._is_env_or_runtime_blocker(signal.content)
-                and self._has_escalation("developer")
-            ):
-                route = self.config.roles["developer"]
-                next_engine = route.escalate_engine or route.engine
-                next_model = route.escalate_model or route.model
-                p.dev_step_escalated = True
-                self._save()
-                reason = " ".join(signal.content.split())[:160]
-                await self._audit(
-                    "orchestrator",
-                    next_engine,
-                    next_model,
-                    ProcessResult(exit_code=0, stdout="", stderr="", duration_sec=0.0),
-                    f"Environment/runtime failure: developer step {step.id} escalated "
-                    f"from {route.engine}/{route.model} to {next_engine}/{next_model}: {reason}",
-                )
-                await self._emit(
-                    "engine_escalated",
-                    role="developer",
-                    step_id=step.id,
-                    from_engine=route.engine,
-                    from_model=route.model,
-                    to_engine=next_engine,
-                    to_model=next_model,
-                    reason=signal.content,
-                )
-                return
-            if self.state.replan_rounds >= self.config.execution.max_replan_rounds:
-                await self._pause("Incremental replan limit reached: " + signal.content)
-            self.state.replan_rounds += 1
-            p.blocker = signal.content
-            p.dev_step_escalated = False
-            await self._transition(TaskStage.REPLAN)
+            await self._handle_dev_escape_signal(step, signal)
             return
         try:
             note = extract_deviation_note(result.final_text)
@@ -655,6 +701,218 @@ class TaskEngine:
         self.state.current_step_index += 1
         p.dev_step_escalated = False
         self._save()
+
+    async def _handle_dev_escape_signal(self, step: StepSpec, signal: EscapeSignal) -> None:
+        p = self._progress
+        if signal.kind == "SPEC_CONFLICT":
+            await self._pause("SPEC_CONFLICT: " + signal.content)
+        if (
+            not p.dev_step_escalated
+            and self._is_env_or_runtime_blocker(signal.content)
+            and self._has_escalation("developer")
+        ):
+            route = self.config.roles["developer"]
+            next_engine = route.escalate_engine or route.engine
+            next_model = route.escalate_model or route.model
+            p.dev_step_escalated = True
+            self._save()
+            reason = " ".join(signal.content.split())[:160]
+            await self._audit(
+                "orchestrator",
+                next_engine,
+                next_model,
+                ProcessResult(exit_code=0, stdout="", stderr="", duration_sec=0.0),
+                f"Environment/runtime failure: developer step {step.id} escalated "
+                f"from {route.engine}/{route.model} to {next_engine}/{next_model}: {reason}",
+            )
+            await self._emit(
+                "engine_escalated",
+                role="developer",
+                step_id=step.id,
+                from_engine=route.engine,
+                from_model=route.model,
+                to_engine=next_engine,
+                to_model=next_model,
+                reason=signal.content,
+            )
+            return
+        if self.state.replan_rounds >= self.config.execution.max_replan_rounds:
+            await self._pause("Incremental replan limit reached: " + signal.content)
+        self.state.replan_rounds += 1
+        p.blocker = signal.content
+        p.dev_step_escalated = False
+        await self._transition(TaskStage.REPLAN)
+
+    async def _run_parallel_slot(
+        self,
+        step: StepSpec,
+        slot: WorktreeSlot,
+        batch_base: str,
+        stat: str,
+        files: list[str],
+        deviations: list[str],
+        commit_lock: asyncio.Lock,
+        worker_semaphore: asyncio.Semaphore | None,
+    ) -> _ParallelSlotResult:
+        outcome = _ParallelSlotResult()
+        try:
+            outcome.result = await self._invoke_role(
+                "developer",
+                prompts.build_dev_step_prompt(self.spec_md, step, stat, files, deviations),
+                AgentMode.WORKSPACE_WRITE,
+                round_num=2 if self._progress.dev_step_escalated else 1,
+                cwd=slot.path,
+                expected_branch=slot.branch,
+                worker_semaphore=worker_semaphore,
+                defer_pause=True,
+            )
+        except _DeferredPause as exc:
+            outcome.result = exc.result
+            outcome.pause_reason = str(exc)
+        if outcome.result is None:
+            return outcome
+        signal = extract_escape_signal(outcome.result.final_text)
+        if signal and signal.kind in {"SPEC_CONFLICT", "REPLAN_NEEDED"}:
+            outcome.signal = signal
+            return outcome
+        try:
+            outcome.deviation_note = extract_deviation_note(outcome.result.final_text)
+        except ProtocolParseError as exc:
+            outcome.pause_reason = outcome.pause_reason or f"Invalid deviation note: {exc}"
+        if not outcome.healthy:
+            return outcome
+
+        # Detach shared dependencies before add -A, and discard only copies
+        # absent from the baseline so local credentials/config cannot be staged.
+        await self.worktrees.unmount_shared_dirs(slot)
+        slot_git = GitOps(slot.path)
+        for value in self.config.project.worktree_copy_files:
+            relative = slot_git._relative_path(value)
+            tracked = await slot_git._git(
+                "ls-tree", "-r", "--name-only", batch_base, "--", relative
+            )
+            if not tracked.strip():
+                (slot.path / relative).unlink(missing_ok=True)
+        async with commit_lock:
+            await slot_git.commit_wip(f"wip(dev): r{self.state.current_round} step {step.id}")
+        return outcome
+
+    async def _develop_parallel_batch(self, batch: list[StepSpec]) -> None:
+        if await self.git.current_branch() != self.state.task_branch:
+            await self._pause("Agent invocation requires the task branch")
+        batch_base = self.state.last_safe_commit
+        if not batch_base or await self.git.head_commit() != batch_base:
+            await self._pause("Parallel development requires a valid last safe commit")
+        stat, files = await self._summary()
+        deviations = list(self.state.deviation_notes)
+        acquired_slots: list[WorktreeSlot] = []
+        released_slots: set[str] = set()
+        merging = False
+        rolled_back = False
+
+        async def release(slot: WorktreeSlot) -> None:
+            if slot.slot_name in released_slots:
+                return
+            try:
+                await self.worktrees.release_slot(slot, delete_branch=True)
+            except Exception:
+                # A broken slot must not prevent the other slots from detaching.
+                logger.exception("Failed to release worktree slot %s", slot.branch)
+            else:
+                released_slots.add(slot.slot_name)
+
+        async def release_all() -> None:
+            for slot in acquired_slots:
+                await release(slot)
+
+        async def rollback_batch() -> None:
+            nonlocal rolled_back
+            await release_all()
+            self.state.last_safe_commit = batch_base
+            await self.git.reset_hard_and_clean(batch_base)
+            self._save()
+            rolled_back = True
+
+        try:
+            for slot_index, _ in enumerate(batch, start=1):
+                acquired_slots.append(
+                    await self.worktrees.acquire_slot(
+                        self.task_id,
+                        slot_index,
+                        batch_base,
+                        shared_dirs=self.config.project.worktree_shared_dirs,
+                        copy_files=self.config.project.worktree_copy_files,
+                    )
+                )
+            commit_lock = asyncio.Lock()
+            fallback_sem = (
+                asyncio.Semaphore(self.config.execution.max_workers_per_project)
+                if self.execution_manager is None
+                else None
+            )
+            outcomes = await asyncio.gather(
+                *(
+                    self._run_parallel_slot(
+                        step, slot, batch_base, stat, files, deviations, commit_lock, fallback_sem
+                    )
+                    for step, slot in zip(batch, acquired_slots, strict=True)
+                ),
+                return_exceptions=True,
+            )
+            for outcome in outcomes:
+                if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                    await rollback_batch()
+                    raise outcome
+            if any(isinstance(outcome, Exception) or not outcome.healthy for outcome in outcomes):
+                await rollback_batch()
+                # Signals take precedence over ordinary invocation failures,
+                # retaining plan order when multiple workers report blockers.
+                for step, outcome in zip(batch, outcomes, strict=True):
+                    if isinstance(outcome, _ParallelSlotResult) and outcome.signal is not None:
+                        await self._handle_dev_escape_signal(step, outcome.signal)
+                        return
+                for outcome in outcomes:
+                    if isinstance(outcome, Exception):
+                        await self._pause(f"Parallel developer failed: {outcome}")
+                    if outcome.pause_reason:
+                        await self._pause(outcome.pause_reason)
+                    if outcome.result is not None:
+                        await self._require_success(outcome.result)
+                return
+
+            merging = True
+            for step, slot, outcome in zip(batch, acquired_slots, outcomes, strict=True):
+                merged, detail = await self.git.merge_no_ff(
+                    slot.branch, f"merge(dev): r{self.state.current_round} step {step.id}"
+                )
+                if merged:
+                    self.state.last_safe_commit = await self.git.head_commit()
+                    if outcome.deviation_note:
+                        self.state.deviation_notes.append(outcome.deviation_note)
+                    self.state.current_step_index += 1
+                    self._save()
+                    await release(slot)
+                else:
+                    await self.git.merge_abort()
+                    await release(slot)
+                    await self._emit(
+                        "parallel_merge_conflict", step_id=step.id, branch=slot.branch, detail=detail
+                    )
+                    previous_index = self.state.current_step_index
+                    await self._develop_serial_step(step)
+                    if (
+                        self.state.stage != TaskStage.DEVELOP
+                        or self.state.current_step_index <= previous_index
+                    ):
+                        return
+            self._progress.dev_step_escalated = False
+            self._save()
+        except BaseException:
+            if not merging and not rolled_back:
+                await rollback_batch()
+            raise
+        finally:
+            await release_all()
 
     async def _replan(self) -> None:
         p = self._progress

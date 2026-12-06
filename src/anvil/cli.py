@@ -39,6 +39,7 @@ from anvil.storage import (
     atomic_write_text,
     sha256_text,
 )
+from anvil.worktree import WorktreeManager
 
 app = typer.Typer(name="anvil", help="Anvil — 多 Agent 闭环研发编排工作台")
 project_app = typer.Typer(help="管理全局注册的本地项目")
@@ -497,6 +498,7 @@ async def _abort_task(project: Path, task_id: str) -> None:
         store = _existing_store(project, task_id)
         state = _load_state(store)
         if state.stage == TaskStage.ABORTED:
+            await WorktreeManager(project).cleanup_task(task_id)
             console.print(f"{task_id}: ABORTED")
             return
         if state.task_branch:
@@ -505,15 +507,18 @@ async def _abort_task(project: Path, task_id: str) -> None:
             git = GitOps(project)
             branch = await git.current_branch()
             task_exists = (await git._git("branch", "--list", state.task_branch)).strip()
-            if branch == state.original_branch and not task_exists:
-                pass  # Preflight crashed before creating the task branch.
-            else:
+            preflight_interrupted = branch == state.original_branch and not task_exists
+            if not preflight_interrupted:
                 if branch != state.task_branch:
                     raise ValueError("中止前请切换到工单分支")
                 original = (await git._git("rev-parse", state.original_branch)).strip()
                 if original != state.base_commit:
                     raise ValueError("原分支已前进，无法按基线恢复；请先处理分支差异")
+            await WorktreeManager(project).cleanup_task(task_id)
+            if not preflight_interrupted:
                 await git.abort_task(state.original_branch, state.base_commit, state.task_branch)
+        else:
+            await WorktreeManager(project).cleanup_task(task_id)
         state.stage = TaskStage.ABORTED
         state.pause_reason = None
         _save_state(store, state)
@@ -552,6 +557,7 @@ async def _finish_task(project: Path, task_id: str, squash: bool, message: str |
         head = await git.head_commit()
         if state.last_safe_commit and head != state.last_safe_commit:
             raise ValueError("终审后提交已变更，请重新确认任务结果")
+        await WorktreeManager(project).cleanup_task(task_id)
         if squash:
             commit_message = message if message is not None else f"feat: {task_id}"
             if not commit_message.strip():

@@ -5,7 +5,7 @@ import subprocess
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from anvil.guards import _matches_glob
-from anvil.process import run_subprocess_streaming
+from anvil.process import ProcessResult, run_subprocess_streaming
 
 
 class GitOps:
@@ -15,6 +15,11 @@ class GitOps:
         self.repo_root = Path(repo_root).resolve()
 
     async def _git(self, *args: str, allowed_codes: tuple[int, ...] = (0,)) -> str:
+        return (await self._git_result(*args, allowed_codes=allowed_codes)).stdout
+
+    async def _git_result(
+        self, *args: str, allowed_codes: tuple[int, ...] = (0,)
+    ) -> ProcessResult:
         # Literal pathspecs protect filenames containing Git glob/magic syntax.
         cmd = ["git", "--no-pager", "--literal-pathspecs", *args]
         result = await run_subprocess_streaming(cmd, self.repo_root)
@@ -22,7 +27,51 @@ class GitOps:
             raise subprocess.CalledProcessError(
                 result.exit_code, cmd, output=result.stdout, stderr=result.stderr
             )
-        return result.stdout
+        return result
+
+    async def is_git_repo(self) -> bool:
+        """Return whether the current directory belongs to a Git repository."""
+        result = await self._git_result("rev-parse", "--git-dir", allowed_codes=(0, 128))
+        return result.exit_code == 0
+
+    async def has_merge_head(self) -> bool:
+        """Return whether an unfinished merge has recorded a MERGE_HEAD."""
+        result = await self._git_result(
+            "rev-parse", "-q", "--verify", "MERGE_HEAD", allowed_codes=(0, 1, 128)
+        )
+        return result.exit_code == 0 and bool(result.stdout.strip())
+
+    async def merge_no_ff(self, branch: str, message: str | None = None) -> tuple[bool, str]:
+        """Merge a revision, leaving conflicts for the caller to resolve or abort."""
+        revision = self._revision(branch)
+        args = ["merge", "--no-ff", "--no-edit"]
+        if message is not None:
+            args.extend(("-m", message))
+        args.append(revision)
+        try:
+            await self._git(*args)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 0:
+                raise
+            try:
+                conflicted = await self.has_merge_head() or bool(
+                    (await self._git("diff", "--name-only", "--diff-filter=U", "-z")).strip()
+                )
+            except subprocess.CalledProcessError:
+                # Probing an unavailable repository must not hide the merge error.
+                raise error from None
+            if conflicted:
+                summary = "\n".join(
+                    part.strip() for part in (error.stdout, error.stderr) if part
+                )
+                return False, (summary or str(error))[:4000]
+            raise
+        return True, await self.head_commit()
+
+    async def merge_abort(self) -> None:
+        """Abort an unfinished merge, tolerating an already clean merge state."""
+        if await self.has_merge_head():
+            await self._git("merge", "--abort")
 
     def _relative_path(self, value: str) -> str:
         path = PurePosixPath(value.replace("\\", "/"))
