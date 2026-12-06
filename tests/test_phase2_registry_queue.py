@@ -856,3 +856,33 @@ def test_cli_queue_run_passes_auto_approve_to_approval_callback(
         assert [(i.task_id, i.status) for i in TaskQueue(git_project).list_items()] == [
             ("task_approval", "PAUSED")
         ]
+
+
+def test_finish_syncs_paused_queue_item_to_done(git_project: Path) -> None:
+    store = _create_cli_task(git_project, "task_sync_finish")
+    tq = TaskQueue(git_project)
+    tq.enqueue("task_sync_finish")
+    tq.mark_status("task_sync_finish", "PAUSED")
+
+    base = _git(git_project, "rev-parse", "HEAD")
+    _git(git_project, "checkout", "-b", "anvil/task_sync_finish")
+    (git_project / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(git_project, "add", "app.py")
+    _git(git_project, "commit", "-m", "wip(dev): r1 step 1")
+    head = _git(git_project, "rev-parse", "HEAD")
+
+    store.save_state(
+        TaskState(
+            task_id="task_sync_finish",
+            stage=TaskStage.APPROVED,
+            original_branch="main",
+            task_branch="anvil/task_sync_finish",
+            base_commit=base,
+            last_safe_commit=head,
+        )
+    )
+
+    succeeded(invoke("finish", "task_sync_finish", "--project", str(git_project), "--squash"))
+    assert [(i.task_id, i.status) for i in TaskQueue(git_project).list_items()] == [
+        ("task_sync_finish", "DONE")
+    ]

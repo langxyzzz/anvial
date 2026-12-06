@@ -559,8 +559,15 @@ async def _finish_task(project: Path, task_id: str, squash: bool, message: str |
             head = await git.finish_squash(state.base_commit, commit_message)
             state.last_safe_commit = head
             _save_state(store, state)
-        console.print(f"已完成 {task_id}: {head}")
-        console.print(f"下一步: 从 {state.task_branch} 向原分支提交 PR 或手动合并。")
+    # Release ProjectLock before syncing TaskQueue, which acquires ProjectLock internally.
+    queue = TaskQueue(project)
+    if queue.queue_path.exists():
+        try:
+            queue.mark_status(task_id, "DONE")
+        except ValueError:
+            pass
+    console.print(f"已完成 {task_id}: {head}")
+    console.print(f"下一步: 从 {state.task_branch} 向原分支提交 PR 或手动合并。")
 
 
 @app.command()
