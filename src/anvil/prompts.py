@@ -6,7 +6,7 @@ _READ_ONLY = (
     "只读角色：严禁修改、新建、删除任何文件，严禁 Git 提交。全部产物仅输出到 stdout。"
     "请直接输出最终结果文本，不要向用户发起交互式确认，不要用最外层 Markdown 代码块包裹整个输出。"
 )
-_WRITE = "仅执行本次指令，禁止 Git 提交、切换分支或修改 .pipeline/。严禁在沙箱内运行全量测试套件（如全量 pytest，易触发沙箱阻塞），仅做语法编译或最小局部校验，完整测试与门禁由编排器在沙箱外执行。"
+_WRITE = "仅执行本次指令，禁止 Git 提交、切换分支或修改 .pipeline/。严禁在沙箱内运行全量测试套件（易触发沙箱阻塞），仅做语法/编译或最小局部校验，完整测试与门禁由编排器在沙箱外执行。"
 _STEPS = """请直接输出最终结果文本，不要向用户发起交互式确认，不要用最外层 Markdown 代码块包裹整个输出。
 严格输出以下 HTML 注释围栏，id 为唯一正整数：
 <!-- ANVIL:STEP id=1 parallel=false -->
@@ -35,7 +35,7 @@ def build_analyst_slice_prompt(spec_md: str, parse_error: str | None = None) -> 
         "严禁按 DTO/Enum/Service 等文件类型机械横切。每步包含完整可编译的功能链路，"
         "并在【涉及文件】中给出精确的类名与方法名锚点（不要写易漂移的绝对行号）。"
         "开发切片严禁安排编写或修改单元测试（全部单测由下游 QA 阶段统一编写），"
-        "且严禁在切片验收条件中要求运行 pytest 或异步测试（仅以语法/编译通过为验收条件）。\n"
+        "且严禁在切片验收条件中要求运行测试套件或异步集成测试（仅以语法/编译通过为验收条件）。\n"
         f"{_STEPS}\n"
         + (f"\n上次格式错误，请完整重写：{parse_error}\n" if parse_error else "")
         + _spec(spec_md)
@@ -48,7 +48,7 @@ def build_analyst_replan_prompt(
     return (
         f"# analyst：增量重规划\n{_READ_ONLY}\n"
         "保留已完成成果，只重排剩余未完成步骤；不得重做已完成切片，禁止复用其 id。"
-        "按功能纵切输出新的剩余步骤（严禁安排编写单元测试或要求在开发阶段运行 pytest/异步测试）。若是业务需求矛盾，改为输出 "
+        "按功能纵切输出新的剩余步骤（严禁安排编写单元测试或要求在开发阶段运行测试套件）。若是业务需求矛盾，改为输出 "
         "<!-- ANVIL:SPEC_CONFLICT -->，说明矛盾并给出 2 个备选方案，等待人工决策。\n"
         f"{_STEPS}\n## 已完成变更\n{completed_diff_stat}\n"
         f"## 阻塞事实\n{blocker_detail}\n## 剩余步骤\n{remaining_steps_md}\n" + _spec(spec_md)
@@ -65,7 +65,7 @@ def build_dev_step_prompt(
     return (
         f"# developer：切片开发\n{_WRITE}\n{_step(step)}\n"
         "仅实现业务源码，严禁新建或修改任何单元测试文件（全部单测由下游测试角色统一编写）；"
-        "严禁在沙箱内运行 pytest 或异步测试，仅做语法编译检查即可。\n"
+        "严禁在沙箱内运行测试套件，仅做语法/编译检查即可。\n"
         "允许吸收局部实现偏差，但必须在 stdout 输出 "
         "<!-- ANVIL:DEVIATION -->偏差及后续影响<!-- ANVIL:END_DEVIATION -->。\n"
         "技术方案受阻时输出 <!-- ANVIL:REPLAN_NEEDED --> 并附阻塞事实；"
